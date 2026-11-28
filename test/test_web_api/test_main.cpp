@@ -214,6 +214,35 @@ void test_api_connected_ignores_unsupported_text() {
     TEST_ASSERT_EQUAL_STRING("Eaton", doc["ups.mfr"].as<const char*>());
 }
 
+// writeUpsVars (streamed /api/ups-vars) writes exactly what generateUpsVars returns, across
+// chunk boundaries: a 7-byte buffer splits every key and value
+static std::string streamedUpsVars(IUpsSource* src) {
+    std::string out;
+    char buf[7];
+    ChunkWriter w(buf, sizeof(buf), [&out](const char* d, size_t n) { out.append(d, n); });
+    WebApiJson::writeUpsVars(src, nullptr, w);
+    w.flush();
+    return out;
+}
+
+void test_api_streamed_matches_string() {
+    TEST_ASSERT_EQUAL_STRING(WebApiJson::generateUpsVars(nullptr).c_str(), streamedUpsVars(nullptr).c_str());
+
+    mockHost.connected = false;
+    mockHost.unsupported = QX_TEXT;
+    TEST_ASSERT_EQUAL_STRING(WebApiJson::generateUpsVars(&mockHost).c_str(), streamedUpsVars(&mockHost).c_str());
+
+    mockHost.connected = true;
+    mockHost.unsupported = "";
+    mockHost.data.set("ups.mfr", "EATON");
+    mockHost.data.set("battery.charge", "100");
+    mockHost.data.set("battery.voltage", "80.4");
+    mockHost.data.set("outlet.1.desc", "PowerShare Outlet 1");
+    String expected = WebApiJson::generateUpsVars(&mockHost);
+    TEST_ASSERT_TRUE(expected.length() > 40);
+    TEST_ASSERT_EQUAL_STRING(expected.c_str(), streamedUpsVars(&mockHost).c_str());
+}
+
 static void upsStatus(JsonDocument& doc, IUpsSource* src) {
     WebApiJson::upsStatusJson(doc["ups"].to<JsonObject>(), src);
 }
@@ -2742,6 +2771,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_api_disconnected_without_unsupported_text);
     RUN_TEST(test_api_disconnected_with_unsupported_text);
     RUN_TEST(test_api_connected_ignores_unsupported_text);
+    RUN_TEST(test_api_streamed_matches_string);
     RUN_TEST(test_ups_status_disconnected);
     RUN_TEST(test_ups_status_unsupported_qx);
     RUN_TEST(test_ups_status_connected_with_model);

@@ -3,22 +3,18 @@
 #include "NetHostname.h"
 #include <string.h>
 
-String WebApiJson::generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides) {
-    if (!usb_ups) {
-        return "{\"error\": \"UPS non inizializzato\"}";
-    }
-    
-    JsonDocument doc;
-    
+static const char kUpsVarsNoSource[] = "{\"error\": \"UPS non inizializzato\"}";
+
+// The document of generateUpsVars and writeUpsVars, for a non-null source
+static void buildUpsVarsDoc(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides,
+                            JsonDocument& doc) {
     if (!usb_ups->isConnected()) {
         doc["_disconnected"] = true;
         doc["ups.status"] = "Disconnected";
         // A Q* UPS recognised but not supported yet (US-132)
         String unsupported = usb_ups->unsupportedDevice();
         if (unsupported.length() > 0) doc["_unsupported"] = unsupported;
-        std::string out_std;
-        serializeJson(doc, out_std);
-        return String(out_std.c_str());
+        return;
     }
     
     auto data = usb_ups->getUPSData();
@@ -99,10 +95,26 @@ String WebApiJson::generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOve
             if (!data->hasKey(key_lower)) put(o.key, o, true);
         }
     }
+}
 
+String WebApiJson::generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides) {
+    if (!usb_ups) return kUpsVarsNoSource;
+    JsonDocument doc;
+    buildUpsVarsDoc(usb_ups, overrides, doc);
     std::string out_std;
     serializeJson(doc, out_std);
     return String(out_std.c_str());
+}
+
+void WebApiJson::writeUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides,
+                              ChunkWriter& writer) {
+    if (!usb_ups) {
+        writer.write(reinterpret_cast<const uint8_t*>(kUpsVarsNoSource), sizeof(kUpsVarsNoSource) - 1);
+        return;
+    }
+    JsonDocument doc;
+    buildUpsVarsDoc(usb_ups, overrides, doc);
+    serializeJson(doc, writer);
 }
 
 void WebApiJson::upsStatusJson(JsonObject ups, IUpsSource* src) {

@@ -17,6 +17,7 @@
 #include "TimeStatus.h"
 #include "NtpSource.h"
 #include "DiagReadStatus.h"
+#include "ChunkWriter.h"
 
 // State of the network time for GET /api/time (US-117), already formatted by the handler
 // so that the native tests do not need a clock. local, abbr, utc and since_sync_s only
@@ -59,6 +60,11 @@ public:
     // unit: "W"|"VA", factor: 1|0.6}. Assente con potenza misurata o calcolata dal driver,
     // senza stima o con UPS scollegato
     static String generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides = nullptr);
+    // Same JSON as generateUpsVars, serialized straight into writer: no std::string and no
+    // String of the whole response. GET /api/ups-vars streams it in chunks, because with a
+    // large UPS (Eaton 5PX, ~90 variables) the copies of the response could run the heap out
+    // while a TLS update check was running, and the failed new aborted the board.
+    static void writeUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides, ChunkWriter& writer);
     // Catalogo dei comandi supportati dall'UPS (US-059, US-062):
     // {"connected", "commands": [{name, description, destructive}]}
     // Nessun blocco in Access Point (US-068): la conferma dei distruttivi la chiede la pagina

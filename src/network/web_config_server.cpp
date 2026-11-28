@@ -858,8 +858,17 @@ void WebConfigServer::handleUpsVars() {
         server.send(503, "application/json", "{\"error\": \"UPS non inizializzato\"}");
         return;
     }
-    String response = WebApiJson::generateUpsVars(ups_source, nut_overrides);
-    server.send(200, "application/json", response);
+    // Streamed like /api/usb/dump: the dashboard polls this, and the whole response as a
+    // String (plus its std::string) was enough to run the heap out with a large UPS
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    char buf[1024];
+    ChunkWriter writer(buf, sizeof(buf), [this](const char* data, size_t len) {
+        server.sendContent(data, len);
+    });
+    WebApiJson::writeUpsVars(ups_source, nut_overrides, writer);
+    writer.flush();
+    server.sendContent("");
 }
 
 void WebConfigServer::handleSystemStatus() {
