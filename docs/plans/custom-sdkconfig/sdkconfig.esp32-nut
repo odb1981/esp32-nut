@@ -22,7 +22,7 @@
 # Stack del task esp_timer: 8192 nel precompilato, 4096 nella v1.8.0 (IDF 5.1). Il task usa
 # meno di 512 byte sotto carico su entrambe le piattaforme; regola max(4096, uso + 1024).
 # Risparmio misurato: 4,2 KB.
-#CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
 
 # Statistiche di FreeRTOS, spente come nella v1.8.0. Il firmware usa solo
 # uxTaskGetStackHighWaterMark(), che non ne dipende; la build collega senza errori.
@@ -34,19 +34,4 @@
 # Buffer dei trasferimenti di controllo dello stack USB host, 256 come nella v1.8.0.
 # hid_host.c alloca i propri trasferimenti della dimensione necessaria; questo valore
 # dimensiona i buffer di enumerazione. Risparmio misurato: 3 KB.
-#CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
-#CONFIG_USB_HOST_HW_BUFFER_BIAS_IN=Y
-
-# Stack & Task Headroom (prevents esp_timer stack canary crash during HID parsing)
-CONFIG_ESP_TIMER_TASK_STACK_SIZE=6144
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
-
-# USB Host Control Transfer Buffer (Eaton/MGE HID report descriptors are >1 KB)
-CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=2048
-CONFIG_USB_HOST_HW_BUFFER_BIAS_IN=y
-
-# N16R8 Flash & Octal PSRAM Configuration
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
