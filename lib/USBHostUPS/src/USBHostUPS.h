@@ -17,11 +17,15 @@
 #include "LinkMonitor.h"
 #include "InputReassembler.h"
 #include "DescriptorRetry.h"
+#include "InputErrorBackoff.h"
 #include "OnlineDischargeLog.h"
+#include "ReportDescLength.h"
+#include "UsbTrafficSummary.h"
 #include "DriverVarStore.h"
 #include "DiagSweep.h"
 #include "EnumWatchdog.h"
 #include "PortCyclePolicy.h"
+#include "StuckCancelPolicy.h"
 #include "PortPowerOnRetry.h"
 #include "QxDesyncPolicy.h"
 #include "DriverRegistry.h"
@@ -31,6 +35,8 @@
 #include "QxRequestBox.h"
 #include "QxProtocols.h"
 #include "InputSilenceGuard.h"
+#include "UsbSerialHost.h"
+#include "ReconnectBridge.h"
 #include <atomic>
 #include <map>
 #include <memory>
@@ -112,14 +118,25 @@ public:
     // Consecutive controlled restarts before this boot (CrashDiag, RTC memory); call before
     // begin(). Above 0, a UPS that does not enumerate gets its port power-cycled (US-121)
     void setAutomaticRestartCount(uint8_t count) { _auto_restart_count = count; }
-    // protocol and novendor of the Q* driver from Board Settings (US-138), any task: protocol
-    // "" for the automatic detection. Applied by the poll task to the bound Q* driver (the
-    // detection starts again, no restart of the board) and to every later Q* attach
-    void setQxSettings(const char* protocol, bool novendor);
+    // protocol, novendor and battery_voltage_reports_one_pack of the Q* driver from Board
+    // Settings (US-138, US-153), any task: protocol "" for the automatic detection. Applied by
+    // the poll task to the bound Q* driver (the detection starts again, no restart of the
+    // board) and to every later Q* attach
+    void setQxSettings(const char* protocol, bool novendor, bool one_pack);
     // Nominal powers of the custom variables of the NUT Server tab for the ups.realpower
     // estimate (US-146, #128), any task: W and VA, 0 for none. Applied by the poll task at
     // the next poll and to every new UPSData (USB reconnection, port power cycle)
     void setCustomPowerNominals(float real_w, float apparent_va);
+    // battery.packs and battery.voltage.{nominal,low,high} of the custom variables for the
+    // Q* driver (US-153, #165 #184, override.* of ups.conf), any task: 0 for none. Read by
+    // the driver at every claim of a protocol, so they apply from the next connection
+    void setCustomBattery(const QxBatteryOverrides& o);
+    // ignorelb of the NUT Server tab and the custom values it compares (US-158, #159), any
+    // task: applied at once to the data (ups.status changes at the next read) and to every
+    // new UPSData (USB reconnection, port power cycle)
+    void setLowBatteryRule(const LowBatteryRule& rule);
+    // The pairs ignorelb can compare on the current data, with the missing keys (US-158)
+    LowBatteryMethod lowBatteryMethod(String& missing) const override;
     // True while a Q* driver is bound (Board Settings shows its section); detected is the
     // claimed protocol ("Megatec 0.10"), empty before a claim
     bool qxDriverInfo(String& detected) const;
@@ -143,15 +160,15 @@ public:
 
     // USB port power cycles since the boot that recovered a stuck control transfer (US-122)
     uint32_t getPortCyclesSinceBoot() const { return _port_cycles.cyclesSinceBoot(); }
-
-    // Free stack of the poll task in bytes (diagnostics)
-    uint32_t getPollTaskStackHighWater() const;
+    // Stuck control transfers canceled on EP0 since the boot (US-157)
+    uint32_t getEp0CancelsSinceBoot() const { return _stat_ep0_cancels; }
 
     const std::vector<HIDUsageDef>& getUsages() const override { return _hid_parser.getUsages(); }
     const HIDUsageDef* getUsageDef(uint32_t usage) const override { return _hid_parser.getUsageDef(usage); }
     const HIDParser* getHIDParser() const override { return &_hid_parser; }
     String getActiveBeeperPath() const override;
     std::vector<NutTable::RWVariable> getWritableVariables() const override;
+    bool stringLength(const char* name, uint8_t& len) const override;
     bool writeUsage(const HIDUsageDef& def, uint32_t value) override;
     // Control of the attached driver (US-105), HidControl when there is none
     const IUpsControl& activeControl() const override;
@@ -193,6 +210,9 @@ private:
         Type type;
         uint16_t length;
         uint32_t ts; // millis() when the HID task received it
+        // TRANSFER_ERROR: hid_host_device_get_in_error() read in the HID task right after the
+        // failure (issue #163), length = the bytes of that transfer
+        int32_t xfer_status;
         hid_host_device_handle_t handle;
         uint8_t data[64]; // Full-speed interrupt IN max packet size
     };
@@ -233,6 +253,10 @@ private:
         void log(const char* level, const char* text) const override { _h.log(level, "%s", text); }
         bool pollingPaused() const override { return _h.isPollingPaused(); }
         void transportResult(int ret) override { _h.onQxTransportResult(ret); }
+        QxBatteryOverrides customBattery() const override {
+            std::lock_guard<std::recursive_mutex> lock(_h._mutex);
+            return _h._custom_battery;
+        }
     private:
         // QX_USB_ERR_* when no control transfer may start now (no device, link back-off,
         // budget over), 0 otherwise
@@ -269,7 +293,6 @@ private:
         USBHostUPS& _h;
     };
     friend class QxRequestPort;
-    static const uint8_t MAX_IN_RECOVERIES = 3;
     static const uint8_t MAX_IN_START_ATTEMPTS = 40;
     // Longest wait for the first full poll after a claim: past it the data is served
     // anyway, and LinkMonitor judges the link (a UPS without status usages never ends it)
@@ -313,6 +336,11 @@ private:
     // Posts a request and waits for the poll task; false when it timed out
     bool postQxRequest(QxRequest& req);
     void claimInterface(hid_host_device_handle_t handle);
+    // Report descriptor read with the lengths of ReportDescLength::order() in turn, as
+    // libusb1.c (issue #195): the HID descriptor (method 1) only for 3746:ffff, every other
+    // device asks wReportDescriptorLength alone. NULL when no length gave a descriptor.
+    uint8_t* readReportDescriptor(hid_host_device_handle_t handle, bool have_info, uint16_t vid,
+                                  uint16_t pid, ReportDescLengths& lengths, size_t& len);
     // nut_usb_get_string() on a device being claimed (issue #91): LANGID from string
     // descriptor 0 (0x0409 when broken), then the string, 3 tries 50 ms apart each.
     // Blocking control transfers, no application lock held. False with out = "" on failure.
@@ -325,13 +353,19 @@ private:
     // vid, pid, quirks and product go to the USB diagnostics export, so a report names the
     // device that is bound instead of the previous one
     void claimQxInterface(hid_host_device_handle_t handle, const DriverRegistry::Match& match,
-                          uint16_t vid, uint16_t pid, uint32_t quirks, const char* product);
+                          uint16_t vid, uint16_t pid, uint32_t quirks, const char* product,
+                          const UpsIdentity& id);
     // claimQxInterface() with a ported transport (US-136): the Q* driver on interface 0
     void attachQxDriver(hid_host_device_handle_t handle, const DriverRegistry::Match& match,
                         std::unique_ptr<QxUsbTransport> transport, uint16_t vid, uint16_t pid,
-                        uint32_t quirks, const char* product);
-    // Drops the state of the bound device, HID or Q* (body of handleDisconnected())
-    void releaseBoundState();
+                        uint32_t quirks, const char* product, const UpsIdentity& id);
+    // Drops the state of the bound device, HID or Q* (body of handleDisconnected()). With
+    // keep_values the UPS data stays, served while the same UPS comes back (US-140).
+    void releaseBoundState(bool keep_values = false);
+    // The outcome of a claim for the values kept across a drop-off (US-140). _mutex held.
+    void applyBridgeClaim(const UpsIdentity& id);
+    // End of a bridge that ran out (US-140), once per service() pass
+    void serviceReconnectBridge(uint32_t now);
     bool deferClaim(hid_host_device_handle_t handle, uint32_t now);
     void clearDeferredClaim(hid_host_device_handle_t handle);
     void processInputReport(const HidEvent& ev);
@@ -355,9 +389,18 @@ private:
     // a device from its connection on and keeps a cancelled enumeration until a detach
     int configuredDeviceCount() const;
     void cycleRootPort();
+    // The two halves of cycleRootPort(), apart for the US-140 test build
+    bool rootPortOff();
+    void rootPortOn();
     // One power on attempt of the root port cycle; then the slow retries of the poll loop
     void tryRootPortPowerOn(uint32_t now);
     void servicePortPowerOn(uint32_t now);
+    // A device enumerated on an ENABLED port: no more power on attempts. After a power off
+    // refused for a pending connection the hub enumerates the UPS without a cycle, and
+    // hub_root_start() would refuse every attempt (US-159, PortPowerOffGuard.h). Only with
+    // the HCD port ENABLED: an event queued before the cycle must not cancel a power on that
+    // waits for the port to leave RECOVERY, or the port would stay off
+    void cancelPortPowerOn();
     // LinkMonitor asked for a restart with a control transfer stuck in the stack (US-122)
     void recoverStuckTransfer(uint32_t now);
     // After a port cycle: true when the poll must not go on (US-122)
@@ -392,6 +435,7 @@ private:
     // generation, the poll task applies it to the bound driver (applyQxSettings())
     char _qx_protocol[QX_PROTOCOL_NAME_MAX] = "";
     bool _qx_novendor = false;
+    bool _qx_one_pack = false; // US-153
     uint32_t _qx_settings_gen = 0;
     uint32_t _qx_settings_applied = 0;
     // Poll task: a new generation of the settings reaches the Q* driver, with no lock held
@@ -401,9 +445,24 @@ private:
     // generation, the poll task hands them to _ups_data (applyPowerNominals())
     float _custom_real_w = 0.0f;
     float _custom_apparent_va = 0.0f;
+    QxBatteryOverrides _custom_battery; // US-153, under _mutex
     uint32_t _power_nominals_gen = 0;
     uint32_t _power_nominals_applied = 0;
     void applyPowerNominals();
+    // ignorelb (US-158), under _mutex: the rule given to every new UPSData, and the method of
+    // the last WARN/INFO line (-1: none yet), so a line is written only when it changes
+    LowBatteryRule _lb_rule;
+    int8_t _lb_logged = -1;
+    // Poll task: the WARN/INFO line when the pairs ignorelb can compare change
+    void logLowBatteryMethod();
+    // Empty _ups_data that keeps the custom nominal powers (US-146) and the ignorelb rule
+    // (US-158), under _mutex
+    void clearUpsData() {
+        _ups_data = UPSData();
+        _ups_data.setCustomPowerNominals(_custom_real_w, _custom_apparent_va);
+        _ups_data.setLowBatteryRule(_lb_rule);
+        _lb_logged = -1;
+    }
     // Interface being closed by the loopTask: its synchronous DISCONNECTED is not queued
     volatile hid_host_device_handle_t _self_close_handle;
     volatile uint32_t _dropped_events;
@@ -418,6 +477,8 @@ private:
     uint32_t _ol_dischrg_checked_at = 0;
 
     String _cached_report_descriptor_hex;
+    // Lengths behind _cached_report_descriptor_hex, for the export (issue #195)
+    ReportDescLengths _report_desc_lengths;
     // Product string as the device sent it, before formatDeviceStrings() splits it
     // (APC "FW:"): the dump must carry it, or a replay cannot rebuild ups.firmware
     String _device_product;
@@ -425,6 +486,23 @@ private:
     // unsupportedDevice(); nullptr / empty on the HID path and without a device
     const char* _qx_transport = nullptr;
     String _unsupported_device;
+    // The serial family next to hid_host (ADR 0014): usb_host_cdc_acm, its device and its
+    // events. Fed in service(); its own lock, never taken with _mutex held by its callbacks
+    UsbSerialHost _serial;
+    static void serialLog(void* ctx, const char* level, const char* text);
+    // ADR 0014 section 6: the Q* driver of a serial device is this host's driver, as the one of
+    // a Q* HID bridge (one UPS, one consumer API), polled by serviceSerialDriver() without the
+    // HID supervision. Poll task only
+    bool _serial_bound = false;
+    uint32_t _serial_port_gen = 0;
+    // The bound HID UPS went away: an open serial device may take the port
+    bool _serial_reattach = false;
+    void serviceSerialPort(uint32_t now);
+    // A HID UPS is being bound: the serial UPS bound before, if any, is released first
+    void releaseSerialUps();
+    void attachSerialQxDriver(uint32_t now);
+    void serviceSerialDriver(uint32_t now);
+    void serviceFirstData(uint32_t now);
     uint16_t _vid;
     uint16_t _pid;
     bool _initialized;
@@ -456,17 +534,40 @@ private:
     bool _in_restart_pending;
     uint8_t _in_start_attempts;
     uint32_t _in_restart_at;
-    uint8_t _in_recoveries;
+    // Restarts of the interface after IN pipe errors, spaced out (issue #36)
+    InputErrorBackoff _in_errors;
+    // The IN pipe errors escalated to a USB port power cycle (issue #163): service() runs it
+    // after the events, outside the event loop
+    bool _in_cycle_due = false;
+    // Restart reason when the IN pipe errors come back after that cycle (issue #163)
+    static constexpr const char* IN_AFTER_CYCLE_REASON =
+        "INPUT transfer keeps failing after the USB port power cycle";
+    // Port power cycle asked by InputErrorBackoff (issue #163)
+    void cycleAfterInputErrors(uint32_t now);
+    // usb_transfer_status_t (or -(esp_err_t) of a failed re-submit) as text, for the log
+    static const char* xferStatusName(int status);
     bool _restart_requested;
     const char* _restart_reason;
 
     // UPS not enumerated after an automatic restart (US-121): poll task only
     EnumWatchdog _enum_wd;
     uint8_t _auto_restart_count = 0;
-    bool _enum_seen = false;  // a HID device connected (or failed to open) since the boot
+    bool _enum_seen = false;  // a HID or serial device connected (or failed to open) since the boot
 
     // Stuck control transfer recovered with a USB port power cycle (US-122): poll task only
     PortCyclePolicy _port_cycles;
+    // First step for a stuck control transfer: cancel it on EP0 (US-157): poll task only.
+    // The claim checks once whether the cancel is available on this device (Ep0Cancel).
+    StuckCancelPolicy _stuck_cancel;
+    uint32_t _stat_ep0_cancels = 0;       // EP0 cancels since the boot (not reset by logStats)
+    uint32_t _stat_ep0_cancels_win = 0;   // EP0 cancels of the traffic summary
+    // The minutes add up: the line on errors or once an hour (US-165)
+    UsbTrafficSummary _traffic_summary;
+    bool _ep0_cancel_ok = false;
+    usb_device_handle_t _ep0_dev = nullptr;
+    uint8_t _ep0_ep_in = 0;
+    bool _ep0_unavailable_logged = false; // the WARN once per boot
+    void noteEp0CancelUnavailable(const char* why);
     // Power on of the root port after any cycle, retried until accepted (issue #78): poll task only
     PortPowerOnRetry _port_power;
     // Q* replies out of step with the commands (US-141): poll task only. The reset runs at
@@ -474,9 +575,44 @@ private:
     QxDesyncPolicy _qx_desync;
     bool _qx_reset_due = false;
 #if defined(NUT_TEST_STUCK_CYCLE) && NUT_TEST_STUCK_CYCLE
-    static const uint32_t TEST_STUCK_EVERY_MS = 90000;
+#ifndef NUT_TEST_STUCK_EVERY_MS
+#define NUT_TEST_STUCK_EVERY_MS 90000 // -DNUT_TEST_STUCK_EVERY_MS=... for a shorter bench run
+#endif
+    static const uint32_t TEST_STUCK_EVERY_MS = NUT_TEST_STUCK_EVERY_MS;
     uint32_t _test_stuck_at = 0;    // last time the pipe was not proven, or a cycle waited
     bool _test_stuck_active = false; // simulated stuck transfer, until the cycle starts
+#endif
+#if defined(NUT_TEST_INPUT_CYCLE) && NUT_TEST_INPUT_CYCLE
+    static const uint32_t TEST_INPUT_CYCLE_EVERY_MS = 60000;
+    uint32_t _test_input_cycle_at = 0; // last time the pipe was not proven, or a cycle waited
+#endif
+
+    // Last values served while the same UPS drops off the bus and comes back (US-140, issue
+    // #36). Written in the poll task under _mutex; isDataStale() reads them under _mutex.
+    ReconnectBridge _bridge;
+    UpsIdentity _bound_id; // the UPS served, from the descriptors read at enumeration
+    // Issue #163: the bridge was started by our own port cycle (powerCyclePort()), and its
+    // disconnection event must not start it again. Poll task only
+    bool _bridge_on_cycle = false;
+#if defined(NUT_TEST_RECONNECT_BRIDGE) && NUT_TEST_RECONNECT_BRIDGE
+    static const uint32_t TEST_BRIDGE_EVERY_MS = 120000;
+    static const uint32_t TEST_PORT_OFF_MS = 7000; // NUT_TEST_RECONNECT_BRIDGE=2
+    uint32_t _test_bridge_at = 0;   // last time the data was not fresh, or a drop-off ran
+    uint32_t _test_port_on_at = 0;  // =2: when the port goes on again, 0 = not off
+#endif
+#if defined(NUT_TEST_EP0_CANCEL) && NUT_TEST_EP0_CANCEL
+    // Test build (US-157): every TEST_EP0_CANCEL_EVERY_MS with the pipe proven, the next
+    // control transfer is canceled on EP0 right after its submit (hid_host test hook)
+#ifndef NUT_TEST_EP0_CANCEL_EVERY_MS
+#define NUT_TEST_EP0_CANCEL_EVERY_MS 90000 // -DNUT_TEST_EP0_CANCEL_EVERY_MS=... for a shorter bench run
+#endif
+    static const uint32_t TEST_EP0_CANCEL_EVERY_MS = NUT_TEST_EP0_CANCEL_EVERY_MS;
+    static USBHostUPS* s_test_ep0_owner;
+    static void testEp0CancelHook(usb_device_handle_t dev);
+    void serviceTestEp0Cancel(uint32_t now);
+    uint32_t _test_ep0_at = 0;            // last time the pipe was not proven, or a cancel ran
+    bool _test_ep0_armed = false;         // hook set, waiting for the next control transfer
+    std::atomic<int> _test_ep0_result{-1}; // Ep0CancelResult of the hook, -1 none yet
 #endif
 
     UPSData _ups_data;

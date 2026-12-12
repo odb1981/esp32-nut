@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { serveIndex } from './support/webui';
+import { clickTab, serveIndex } from './support/webui';
 
 // US-059 — "UPS Commands" page. Serves the real data/www sources (support/webui.ts)
 // and mocks every API the page calls with page.route. US-068: destructive
@@ -50,7 +50,7 @@ function defaultMock(): Mock {
 
 async function openCommandsTab(page: Page) {
   await page.goto('http://esp32.local/');
-  await page.locator('button.tab[data-target="commands"]').click();
+  await clickTab(page, 'commands');
   await expect(page.locator('#content-commands')).toHaveClass(/active/);
 }
 
@@ -178,6 +178,11 @@ test.describe('UPS Commands page (US-059)', () => {
     await openCommandsTab(page);
 
     const row = page.locator('.cmd-row[data-cmd="beeper.enable"]');
+    // The page slides in (fadeIn, 0.4 s): measured during it, the heights differ by a few
+    // hundred-thousandths of a pixel from the ones after it. Only the page's own animation:
+    // the subtree has endless ones (pulsing indicators)
+    await page.locator('#content-commands').evaluate(el =>
+      Promise.all(el.getAnimations().map(a => a.finished)));
     // Positions relative to the row: the click may scroll the page
     const layout = () => row.evaluate(r => {
       const rb = r.getBoundingClientRect();

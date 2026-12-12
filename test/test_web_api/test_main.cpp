@@ -24,6 +24,8 @@ public:
     UPSDataLock getUPSData() const override { hostCalls++; return UPSDataLock(data, this); }
     bool isConnected() const override { hostCalls++; return connected; }
     String getUPSStatusString() const override { return connected ? "OL" : "UNKNOWN"; }
+    // As USBHostUPS (US-158): the pairs of ignorelb on the data and the rule of the mock
+    LowBatteryMethod lowBatteryMethod(String& missing) const override { return UPSData::lowBatteryMethod(data, &missing); }
     bool setBeeper(bool enable) override { return true; }
     bool supportsBeeperToggle() const override { return true; }
     // As GenericDriver (US-079): the commands of the genericHid2Nut() rows
@@ -178,6 +180,38 @@ void test_api_connected_host_with_data() {
     TEST_ASSERT_TRUE(doc["ups.beeper.switchable"].isNull());
 }
 
+// --- #180: only valid JSON numbers go unquoted ---
+
+void test_is_json_number() {
+    const char* yes[] = { "0", "5", "100", "-3", "0.5", "230.4", "-0.25", "12345678901234" };
+    const char* no[]  = { "", "-", ".", "02303.02", "0665", "05", "-05", "5.", ".5", "-.5",
+                          "1.2.3", "1e3", "+5", " 5", "5 ", "abc" };
+    for (const char* v : yes) TEST_ASSERT_TRUE_MESSAGE(WebApiJson::isJsonNumber(v), v);
+    for (const char* v : no)  TEST_ASSERT_FALSE_MESSAGE(WebApiJson::isJsonNumber(v), v);
+}
+
+// The PowerShield PSCM1100 of #180: the whole response failed to parse
+void test_ups_vars_leading_zero_values_stay_strings() {
+    mockHost.connected = true;
+    mockHost.data.set("ups.firmware", "02303.02");
+    mockHost.data.set("ups.vendorid", "0665");
+    mockHost.data.set("ups.productid", "5161");
+    mockHost.data.set("input.voltage", "238.3");
+    mockHost.data.set("ups.load", "5");
+    String out = WebApiJson::generateUpsVars(&mockHost);
+
+    JsonDocument doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, out));
+    TEST_ASSERT_TRUE(doc["ups.firmware"].is<const char*>());
+    TEST_ASSERT_EQUAL_STRING("02303.02", doc["ups.firmware"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("0665", doc["ups.vendorid"].as<const char*>());
+    // Valid numbers stay numbers, with their digits
+    TEST_ASSERT_TRUE(doc["ups.productid"].is<int>());
+    TEST_ASSERT_EQUAL(5161, doc["ups.productid"].as<int>());
+    TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"input.voltage\":238.3"));
+    TEST_ASSERT_NOT_NULL(strstr(out.c_str(), "\"ups.load\":5"));
+}
+
 // --- US-132: Q* UPS recognised but not supported yet ---
 
 static const char* QX_TEXT = "Q* UPS (USB transport: hunnox)";
@@ -239,6 +273,18 @@ void test_ups_status_unsupported_qx() {
     upsStatus(doc, &mockHost);
     TEST_ASSERT_EQUAL_STRING("Not supported yet", doc["ups"]["status"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING(QX_TEXT, doc["ups"]["unsupported"].as<const char*>());
+    TEST_ASSERT_TRUE(doc["ups"]["stale"].isNull());
+}
+
+// ADR 0014: a USB serial device without a protocol takes the same "Not supported yet" path
+void test_ups_status_unsupported_serial() {
+    mockHost.connected = false;
+    mockHost.stale = true;
+    mockHost.unsupported = "USB serial: XR21V141x (04E2:1410)";
+    JsonDocument doc;
+    upsStatus(doc, &mockHost);
+    TEST_ASSERT_EQUAL_STRING("Not supported yet", doc["ups"]["status"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("USB serial: XR21V141x (04E2:1410)", doc["ups"]["unsupported"].as<const char*>());
     TEST_ASSERT_TRUE(doc["ups"]["stale"].isNull());
 }
 
@@ -1261,8 +1307,9 @@ void test_board_json_with_qx(void) {
     BoardQxInfo qx = { "Megatec 0.10" };
     String json = WebApiJson::boardSettingsJson(board(), s, AutoShutdownAvailability::AVAILABLE, &qx);
     TEST_ASSERT_TRUE(json.endsWith(
-        ",\"qx\":{\"protocol\":\"hunnox\",\"novendor\":true,"
-        "\"protocols\":[\"mustek\",\"megatec/old\",\"megatec\",\"zinto\",\"hunnox\",\"innovatae\",\"q1\"],"
+        ",\"qx\":{\"protocol\":\"hunnox\",\"novendor\":true,\"battery_voltage_reports_one_pack\":false,"
+        "\"protocols\":[\"voltronic\",\"voltronic-qs-hex\",\"mustek\",\"megatec/old\",\"megatec\",\"zinto\","
+        "\"hunnox\",\"innovatae\",\"q1\"],"
         "\"detected\":\"Megatec 0.10\"}}"));
     // Automatic, nothing claimed yet
     BoardQxInfo none = { "" };
@@ -1272,7 +1319,14 @@ void test_board_json_with_qx(void) {
     TEST_ASSERT_EQUAL_STRING("", doc["qx"]["protocol"]);
     TEST_ASSERT_FALSE(doc["qx"]["novendor"].as<bool>());
     TEST_ASSERT_EQUAL_STRING("", doc["qx"]["detected"]);
-    TEST_ASSERT_EQUAL(7, (int)doc["qx"]["protocols"].size());
+    TEST_ASSERT_EQUAL(9, (int)doc["qx"]["protocols"].size());
+    // US-153: off by default, on when set
+    TEST_ASSERT_FALSE(doc["qx"]["battery_voltage_reports_one_pack"].as<bool>());
+    BoardSettings on = defaultsFor(board());
+    on.qx_one_pack = true;
+    JsonDocument doc2;
+    deserializeJson(doc2, WebApiJson::boardSettingsJson(board(), on, AutoShutdownAvailability::AVAILABLE, &none));
+    TEST_ASSERT_TRUE(doc2["qx"]["battery_voltage_reports_one_pack"].as<bool>());
 }
 
 void test_board_body_qx_protocol_accepts_known_and_empty(void) {
@@ -1302,7 +1356,7 @@ void test_board_body_qx_protocol_rejects_unknown(void) {
     BoardSettings cur = defaultsFor(board()), next;
     bool restart;
     String out;
-    const char* bad[] = { "{\"qx_protocol\":\"megatec-old\"}", "{\"qx_protocol\":\"voltronic\"}",
+    const char* bad[] = { "{\"qx_protocol\":\"megatec-old\"}", "{\"qx_protocol\":\"voltronic-qs\"}",
                           "{\"qx_protocol\":3}", "{\"qx_protocol\":true}", "{\"qx_protocol\":null}",
                           "{\"qx_protocol\":\"megatec_with_a_very_long_name\"}" };
     for (const char* b : bad) {
@@ -1324,6 +1378,29 @@ void test_board_body_qx_novendor(void) {
     TEST_ASSERT_EQUAL(0, checkBoard("{\"qx_novendor\":false}", board(), cur, next, restart, out));
     TEST_ASSERT_FALSE(next.qx_novendor);
     const char* bad[] = { "{\"qx_novendor\":\"yes\"}", "{\"qx_novendor\":1}" };
+    for (const char* b : bad) {
+        TEST_ASSERT_EQUAL_MESSAGE(400, checkBoard(b, board(), cur, next, restart, out), b);
+        TEST_ASSERT_EQUAL_STRING("{\"error\":\"Invalid request\"}", out.c_str());
+    }
+}
+
+// US-153: battery_voltage_reports_one_pack, bool only, kept when absent
+void test_board_body_qx_one_pack(void) {
+    BoardSettings cur = defaultsFor(board()), next;
+    bool restart = true;
+    String out;
+    TEST_ASSERT_EQUAL(0, checkBoard("{\"qx_battery_voltage_reports_one_pack\":true}", board(), cur, next, restart,
+                                    out));
+    TEST_ASSERT_TRUE(next.qx_one_pack);
+    TEST_ASSERT_FALSE(restart);
+    cur.qx_one_pack = true;
+    TEST_ASSERT_EQUAL(0, checkBoard("{\"qx_novendor\":true}", board(), cur, next, restart, out));
+    TEST_ASSERT_TRUE(next.qx_one_pack);
+    TEST_ASSERT_EQUAL(0, checkBoard("{\"qx_battery_voltage_reports_one_pack\":false}", board(), cur, next, restart,
+                                    out));
+    TEST_ASSERT_FALSE(next.qx_one_pack);
+    const char* bad[] = { "{\"qx_battery_voltage_reports_one_pack\":\"yes\"}",
+                          "{\"qx_battery_voltage_reports_one_pack\":1}" };
     for (const char* b : bad) {
         TEST_ASSERT_EQUAL_MESSAGE(400, checkBoard(b, board(), cur, next, restart, out), b);
         TEST_ASSERT_EQUAL_STRING("{\"error\":\"Invalid request\"}", out.c_str());
@@ -1593,6 +1670,160 @@ void test_hostname_json(void) {
     TEST_ASSERT_EQUAL_STRING("esp32-nut-56d784", def["hostname"]["name"]);
 }
 
+// --- US-162: POST /api/network/static-ip and network.static_ip ---
+
+static uint32_t ip4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | d;
+}
+
+static StaticIpConfig savedStaticIp() {
+    StaticIpConfig c;
+    c.enabled = true;
+    c.ip = ip4(192, 168, 1, 50);
+    c.mask = ip4(255, 255, 255, 0);
+    c.gateway = ip4(192, 168, 1, 254);
+    c.dns1 = ip4(1, 1, 1, 1);
+    c.dns2 = ip4(8, 8, 8, 8);
+    return c;
+}
+
+static const StaticIpConfig UNCHANGED = []() {
+    StaticIpConfig c;
+    c.ip = 0xDEADBEEF;
+    return c;
+}();
+
+static int staticIpStatus(const char* json, const StaticIpConfig& saved, StaticIpConfig& next, String& out) {
+    JsonDocument doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, json));
+    next = UNCHANGED;
+    out = "";
+    return WebApiJson::checkStaticIpBody(doc, saved, next, out);
+}
+
+static const char* VALID_STATIC_BODY =
+    "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\","
+    "\"dns1\":\"10.0.0.1\",\"dns2\":\"9.9.9.9\"}";
+
+void test_static_ip_body_valid(void) {
+    StaticIpConfig next;
+    String out;
+    TEST_ASSERT_EQUAL(0, staticIpStatus(VALID_STATIC_BODY, StaticIpConfig(), next, out));
+    TEST_ASSERT_TRUE(next.enabled);
+    TEST_ASSERT_EQUAL_HEX32(ip4(10, 0, 0, 20), next.ip);
+    TEST_ASSERT_EQUAL_HEX32(ip4(255, 255, 255, 0), next.mask);
+    TEST_ASSERT_EQUAL_HEX32(ip4(10, 0, 0, 1), next.gateway);
+    TEST_ASSERT_EQUAL_HEX32(ip4(10, 0, 0, 1), next.dns1);
+    TEST_ASSERT_EQUAL_HEX32(ip4(9, 9, 9, 9), next.dns2);
+    TEST_ASSERT_EQUAL_STRING("", out.c_str());
+}
+
+void test_static_ip_body_secondary_dns_optional(void) {
+    const char* bodies[] = {
+        "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"10.0.0.1\"}",
+        "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"10.0.0.1\","
+        "\"dns2\":\"\"}" };
+    for (const char* json : bodies) {
+        StaticIpConfig next;
+        String out;
+        TEST_ASSERT_EQUAL_MESSAGE(0, staticIpStatus(json, savedStaticIp(), next, out), json);
+        TEST_ASSERT_EQUAL_HEX32_MESSAGE(0, next.dns2, json);
+    }
+}
+
+void test_static_ip_body_enabled_missing_or_not_a_bool(void) {
+    const char* bodies[] = { "{}", "{\"enabled\":1}", "{\"enabled\":\"true\"}", "{\"enabled\":null}" };
+    for (const char* json : bodies) {
+        StaticIpConfig next;
+        String out;
+        TEST_ASSERT_EQUAL_MESSAGE(400, staticIpStatus(json, savedStaticIp(), next, out), json);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE("{\"error\":\"Invalid request\"}", out.c_str(), json);
+        TEST_ASSERT_TRUE_MESSAGE(next == UNCHANGED, json);
+    }
+}
+
+void test_static_ip_body_disabled_keeps_the_saved_values(void) {
+    StaticIpConfig next;
+    String out;
+    TEST_ASSERT_EQUAL(0, staticIpStatus("{\"enabled\":false,\"ip\":\"bad\"}", savedStaticIp(), next, out));
+    StaticIpConfig expected = savedStaticIp();
+    expected.enabled = false;
+    TEST_ASSERT_TRUE(next == expected);
+}
+
+void test_static_ip_body_invalid_field(void) {
+    struct Case {
+        const char* json;
+        const char* error;
+        const char* field;
+    };
+    const Case cases[] = {
+        { "{\"enabled\":true,\"ip\":\"10.0.0.300\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\"}",
+          "Invalid IP address", "ip" },
+        { "{\"enabled\":true,\"ip\":5,\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\"}",
+          "Invalid IP address", "ip" },
+        { "{\"enabled\":true,\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\"}",
+          "Invalid IP address", "ip" },
+        { "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.0.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\"}",
+          "Invalid subnet mask: use a contiguous mask from /1 (128.0.0.0) to /30 (255.255.255.252)", "mask" },
+        { "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"\",\"dns1\":\"1.1.1.1\"}",
+          "Invalid gateway", "gateway" },
+        { "{\"enabled\":true,\"ip\":\"10.0.1.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\"}",
+          "The IP address must be in the same subnet as the gateway", "ip" },
+        { "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"one\"}",
+          "Invalid primary DNS server", "dns1" },
+        { "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\","
+          "\"dns2\":\"224.0.0.1\"}",
+          "Invalid secondary DNS server", "dns2" },
+        { "{\"enabled\":true,\"ip\":\"10.0.0.20\",\"mask\":\"255.255.255.0\",\"gateway\":\"10.0.0.1\",\"dns1\":\"1.1.1.1\","
+          "\"dns2\":7}",
+          "Invalid secondary DNS server", "dns2" },
+    };
+    for (const Case& c : cases) {
+        StaticIpConfig next;
+        String out;
+        TEST_ASSERT_EQUAL_MESSAGE(400, staticIpStatus(c.json, savedStaticIp(), next, out), c.json);
+        JsonDocument reply;
+        TEST_ASSERT_FALSE(deserializeJson(reply, out.c_str()));
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(c.error, reply["error"].as<const char*>(), c.json);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(c.field, reply["field"].as<const char*>(), c.json);
+        TEST_ASSERT_TRUE_MESSAGE(next == UNCHANGED, c.json);
+    }
+}
+
+void test_static_ip_json(void) {
+    JsonDocument doc;
+    WebApiJson::staticIpJson(doc["static_ip"].to<JsonObject>(), savedStaticIp());
+    std::string out;
+    serializeJson(doc["static_ip"], out);
+    TEST_ASSERT_EQUAL_STRING("{\"enabled\":true,\"ip\":\"192.168.1.50\",\"mask\":\"255.255.255.0\","
+                             "\"gateway\":\"192.168.1.254\",\"dns1\":\"1.1.1.1\",\"dns2\":\"8.8.8.8\","
+                             "\"paused\":false}",
+                             out.c_str());
+
+    JsonDocument none;
+    WebApiJson::staticIpJson(none["static_ip"].to<JsonObject>(), StaticIpConfig());
+    out.clear();
+    serializeJson(none["static_ip"], out);
+    TEST_ASSERT_EQUAL_STRING(
+        "{\"enabled\":false,\"ip\":\"\",\"mask\":\"\",\"gateway\":\"\",\"dns1\":\"\",\"dns2\":\"\",\"paused\":false}",
+        out.c_str());
+}
+
+// US-163: a saved static IP that this session does not use (double reset)
+void test_static_ip_json_paused(void) {
+    JsonDocument doc;
+    WebApiJson::staticIpJson(doc["static_ip"].to<JsonObject>(), savedStaticIp(), true);
+    TEST_ASSERT_TRUE(doc["static_ip"]["paused"].is<bool>());
+    TEST_ASSERT_TRUE(doc["static_ip"]["paused"].as<bool>());
+    TEST_ASSERT_TRUE(doc["static_ip"]["enabled"].as<bool>());
+
+    JsonDocument used;
+    WebApiJson::staticIpJson(used["static_ip"].to<JsonObject>(), savedStaticIp(), false);
+    TEST_ASSERT_TRUE(used["static_ip"]["paused"].is<bool>());
+    TEST_ASSERT_FALSE(used["static_ip"]["paused"].as<bool>());
+}
+
 // --- US-126: GET/POST /api/network/eth and network.links with a W5500 ---
 
 static EthSpiSettings ethExample() {
@@ -1604,7 +1835,7 @@ void test_eth_spi_json_off(void) {
     String json = WebApiJson::ethSpiJson(board(), ethSpiDefaults(), "off", "");
     TEST_ASSERT_EQUAL_STRING(
         "{\"available\":true,\"enabled\":false,\"pins\":{\"sck\":null,\"mosi\":null,\"miso\":null,\"cs\":null,"
-        "\"irq\":null,\"rst\":null},\"strapping\":[0,3,45,46],\"status\":{\"state\":\"off\"}}",
+        "\"irq\":null,\"rst\":null},\"strapping\":[0,3,45,46],\"led_pins\":[48,38],\"status\":{\"state\":\"off\"}}",
         json.c_str());
 }
 
@@ -1612,7 +1843,7 @@ void test_eth_spi_json_active(void) {
     String json = WebApiJson::ethSpiJson(board(), ethExample(), "active", "");
     TEST_ASSERT_EQUAL_STRING(
         "{\"available\":true,\"enabled\":true,\"pins\":{\"sck\":12,\"mosi\":11,\"miso\":13,\"cs\":10,"
-        "\"irq\":9,\"rst\":14},\"strapping\":[0,3,45,46],\"status\":{\"state\":\"active\"}}",
+        "\"irq\":9,\"rst\":14},\"strapping\":[0,3,45,46],\"led_pins\":[48,38],\"status\":{\"state\":\"active\"}}",
         json.c_str());
 }
 
@@ -1685,6 +1916,44 @@ void test_eth_spi_body_forbidden_pin(void) {
     TEST_ASSERT_EQUAL_STRING("{\"error\":\"GPIO 300 does not exist on this board\"}", out.c_str());
 }
 
+// US-171 (#200): LilyGO T-ETH-Elite, W5500 on the status LED pin 48 of the S3 image
+static EthSpiSettings ethElite() {
+    EthSpiSettings s = { true, 48, 21, 47, 45, 14, -1 };
+    return s;
+}
+
+void test_eth_spi_body_led_pin_allowed_with_a_warning(void) {
+    EthSpiSettings next;
+    bool restart = false;
+    String out;
+    TEST_ASSERT_EQUAL(0, ethStatus("{\"enabled\":true,\"pins\":{\"sck\":48,\"mosi\":21,\"miso\":47,\"cs\":45,"
+                                   "\"irq\":14,\"rst\":null}}",
+                                   ethSpiDefaults(), next, restart, out));
+    TEST_ASSERT_TRUE(restart);
+    TEST_ASSERT_TRUE(next == ethElite());
+    TEST_ASSERT_EQUAL_STRING(
+        "{\"success\":true,\"restart\":true,\"warnings\":["
+        "\"GPIO 45 is a strapping pin: the board may not boot if the module pulls it at power-on\","
+        "\"GPIO 48 is a status LED pin: the LED stays off while the W5500 is enabled\"]}",
+        out.c_str());
+}
+
+void test_board_json_without_led_when_the_w5500_takes_its_pin(void) {
+    const BoardConfig in_use = boardWithEthSpi(board(), ethElite());
+    JsonDocument doc;
+    TEST_ASSERT_FALSE(
+        deserializeJson(doc, WebApiJson::boardSettingsJson(in_use, defaultsFor(board()),
+                                                           AutoShutdownAvailability::AVAILABLE)));
+    TEST_ASSERT_TRUE(doc["led"].isNull());
+    TEST_ASSERT_EQUAL_STRING("otg", doc["usb"]["port"]);
+
+    BoardSettings cur = defaultsFor(board()), next;
+    bool restart;
+    String out;
+    TEST_ASSERT_EQUAL(400, checkBoard("{\"led_on\":false}", in_use, cur, next, restart, out));
+    TEST_ASSERT_EQUAL_STRING("{\"error\":\"No status LED on this board\"}", out.c_str());
+}
+
 void test_eth_spi_body_duplicate_and_required(void) {
     EthSpiSettings next;
     bool restart = false;
@@ -1732,7 +2001,8 @@ void test_eth_spi_json_with_mode(void) {
     String json = WebApiJson::ethSpiJson(board(), ethExample(), NetworkMode::ETHERNET, "active", "");
     TEST_ASSERT_EQUAL_STRING(
         "{\"available\":true,\"enabled\":true,\"mode\":\"ethernet\",\"pins\":{\"sck\":12,\"mosi\":11,\"miso\":13,"
-        "\"cs\":10,\"irq\":9,\"rst\":14},\"strapping\":[0,3,45,46],\"status\":{\"state\":\"active\"}}",
+        "\"cs\":10,\"irq\":9,\"rst\":14},\"strapping\":[0,3,45,46],\"led_pins\":[48,38],"
+        "\"status\":{\"state\":\"active\"}}",
         json.c_str());
 
     JsonDocument doc;
@@ -1912,6 +2182,69 @@ void test_overrides_json_without_ups() {
     TEST_ASSERT_TRUE(doc["overrides"][0]["ups_value"].isNull());
     deserializeJson(doc, WebApiJson::nutOverridesJson(std::vector<NutOverride>(), nullptr));
     TEST_ASSERT_EQUAL(0, doc["overrides"].size());
+}
+
+// --- US-158: ignorelb in GET /api/nut/overrides and POST /api/nut/ignorelb ---
+
+static String lbMethodOf(bool on, JsonDocument& doc) {
+    deserializeJson(doc, WebApiJson::nutOverridesJson(std::vector<NutOverride>(), &mockHost, on));
+    return String(doc["ignorelb"]["method"].as<const char*>());
+}
+
+void test_overrides_json_ignorelb_methods() {
+    JsonDocument doc;
+    // Default (callers of before): off; no pair on the data
+    deserializeJson(doc, WebApiJson::nutOverridesJson(std::vector<NutOverride>(), &mockHost));
+    TEST_ASSERT_FALSE(doc["ignorelb"]["on"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("none", doc["ignorelb"]["method"]);
+    JsonArray missing = doc["ignorelb"]["missing"].as<JsonArray>();
+    TEST_ASSERT_EQUAL(4, missing.size());
+    TEST_ASSERT_EQUAL_STRING("battery.charge", missing[0]);
+    TEST_ASSERT_EQUAL_STRING("battery.runtime.low", missing[3]);
+
+    mockHost.data.set("battery.charge", "80");
+    LowBatteryRule r;
+    r.ignorelb = true;
+    r.charge_low = "40";
+    mockHost.data.setLowBatteryRule(r);
+    TEST_ASSERT_EQUAL_STRING("charge", lbMethodOf(true, doc).c_str());
+    TEST_ASSERT_TRUE(doc["ignorelb"]["on"].as<bool>());
+    TEST_ASSERT_EQUAL(2, doc["ignorelb"]["missing"].size());
+    TEST_ASSERT_EQUAL_STRING("battery.runtime", doc["ignorelb"]["missing"][0]);
+
+    mockHost.data.set("battery.runtime", "600");
+    mockHost.data.set("battery.runtime.low", "120");
+    TEST_ASSERT_EQUAL_STRING("charge+runtime", lbMethodOf(true, doc).c_str());
+    TEST_ASSERT_EQUAL(0, doc["ignorelb"]["missing"].size());
+
+    mockHost.data.remove("battery.charge");
+    TEST_ASSERT_EQUAL_STRING("runtime", lbMethodOf(true, doc).c_str());
+    TEST_ASSERT_EQUAL_STRING("battery.charge", doc["ignorelb"]["missing"][0]);
+}
+
+void test_overrides_json_ignorelb_unknown_without_ups() {
+    JsonDocument doc;
+    mockHost.connected = false;
+    TEST_ASSERT_EQUAL_STRING("unknown", lbMethodOf(true, doc).c_str());
+    TEST_ASSERT_EQUAL(0, doc["ignorelb"]["missing"].size());
+    deserializeJson(doc, WebApiJson::nutOverridesJson(std::vector<NutOverride>(), nullptr, true));
+    TEST_ASSERT_EQUAL_STRING("unknown", doc["ignorelb"]["method"]);
+    TEST_ASSERT_TRUE(doc["ignorelb"]["on"].as<bool>());
+}
+
+void test_ignorelb_body() {
+    bool on = false;
+    String response;
+    TEST_ASSERT_EQUAL(0, WebApiJson::checkIgnoreLbBody("{\"on\":true}", on, response));
+    TEST_ASSERT_TRUE(on);
+    TEST_ASSERT_EQUAL(0, WebApiJson::checkIgnoreLbBody("{\"on\":false}", on, response));
+    TEST_ASSERT_FALSE(on);
+    TEST_ASSERT_EQUAL(400, WebApiJson::checkIgnoreLbBody("{\"on\":\"yes\"}", on, response));
+    TEST_ASSERT_EQUAL_STRING("{\"error\":\"Invalid request\"}", response.c_str());
+    TEST_ASSERT_EQUAL(400, WebApiJson::checkIgnoreLbBody("{\"on\":1}", on, response));
+    TEST_ASSERT_EQUAL(400, WebApiJson::checkIgnoreLbBody("{}", on, response));
+    TEST_ASSERT_EQUAL(400, WebApiJson::checkIgnoreLbBody("not json", on, response));
+    TEST_ASSERT_EQUAL(400, WebApiJson::checkIgnoreLbBody("", on, response));
 }
 
 // --- US-146: _realpower_estimate in GET /api/ups-vars ---
@@ -2441,6 +2774,37 @@ void test_time_json_without_time(void) {
     TEST_ASSERT_EQUAL_STRING("waiting", doc["status"]["state"].as<const char*>());
 }
 
+// "time" of /api/system-status: the clock row of the sidebar
+
+void test_clock_status_json_with_time(void) {
+    JsonDocument doc;
+    WebApiJson::clockStatusJson(doc["time"].to<JsonObject>(), true, String("Asia/Jakarta"), String("14:05"), String("WIB"));
+    TEST_ASSERT_TRUE(doc["time"]["synced"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("Asia/Jakarta", doc["time"]["zone"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("14:05", doc["time"]["local"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("WIB", doc["time"]["abbr"].as<const char*>());
+}
+
+void test_clock_status_json_without_time(void) {
+    JsonDocument doc;
+    // Without a valid time there is no local time or abbreviation, not empty ones; the zone stays
+    // so the page can still tell a zone left on UTC
+    WebApiJson::clockStatusJson(doc["time"].to<JsonObject>(), false, String("UTC"), String(), String());
+    TEST_ASSERT_FALSE(doc["time"]["synced"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("UTC", doc["time"]["zone"].as<const char*>());
+    TEST_ASSERT_TRUE(doc["time"]["local"].isNull());
+    TEST_ASSERT_TRUE(doc["time"]["abbr"].isNull());
+}
+
+void test_clock_status_json_zone_utc_with_time(void) {
+    JsonDocument doc;
+    // The case the sidebar warns about: a valid time with the zone still on UTC
+    WebApiJson::clockStatusJson(doc["time"].to<JsonObject>(), true, String("UTC"), String("07:05"), String("UTC"));
+    TEST_ASSERT_TRUE(doc["time"]["synced"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("UTC", doc["time"]["zone"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("07:05", doc["time"]["local"].as<const char*>());
+}
+
 void test_time_json_zones(void) {
     TimeStatusView v = { TimeState::Waiting, false, String(), String(), String(), 0 };
     JsonDocument doc;
@@ -2609,72 +2973,136 @@ void test_time_body_dhcp(void) {
     TEST_ASSERT_EQUAL_STRING("{\"error\":\"Server required to enable NTP\"}", out.c_str());
 }
 
-// --- Online firmware update ---
+// --- Firmware update check (US-155: the browser asks GitHub) ---
 
-static UpdateStatus updateStatus() {
-    UpdateStatus s;
-    s.current = "v1.16.0";
-    s.latest = "v1.17.0";
-    s.release_url = "https://github.com/maverick1982/esp32-nut/releases/tag/v1.17.0";
-    s.asset_name = "esp32-nut-v1.17.0-esp32-p4-eth-v1-ota.bin";
-    s.asset_size = 3247719;
-    s.asset_verified = true;
-    s.checked = true;
-    s.last_check_ok = true;
-    s.checked_age_s = 120;
-    s.phase = UpdatePhase::Downloading;
-    s.progress = 42;
-    s.auto_check = true;
-    return s;
+static JsonDocument updateInfo(const char* current, const char* suffix, bool auto_check) {
+    JsonDocument doc;
+    deserializeJson(doc, WebApiJson::updateInfoJson(current, "maverick1982/esp32-nut", suffix, auto_check).c_str());
+    return doc;
 }
 
-void test_update_status_json(void) {
-    JsonDocument doc;
-    deserializeJson(doc, WebApiJson::updateStatusJson(updateStatus()).c_str());
-    TEST_ASSERT_EQUAL_STRING("v1.16.0", doc["current"].as<const char*>());
-    TEST_ASSERT_EQUAL_STRING("v1.17.0", doc["latest"].as<const char*>());
-    TEST_ASSERT_TRUE(doc["available"].as<bool>());
-    TEST_ASSERT_TRUE(doc["installable"].as<bool>());
+void test_update_info_json(void) {
+    JsonDocument doc = updateInfo("v1.18.0", "-esp32-s3-standard", true);
+    TEST_ASSERT_EQUAL(5, doc.as<JsonObject>().size());
+    TEST_ASSERT_EQUAL_STRING("v1.18.0", doc["current"].as<const char*>());
     TEST_ASSERT_TRUE(doc["release_build"].as<bool>());
-    TEST_ASSERT_EQUAL_STRING("esp32-nut-v1.17.0-esp32-p4-eth-v1-ota.bin", doc["asset"]["name"].as<const char*>());
-    TEST_ASSERT_EQUAL(3247719, doc["asset"]["size"].as<int>());
-    TEST_ASSERT_TRUE(doc["asset"]["verified"].as<bool>());
-    TEST_ASSERT_EQUAL(120, doc["checked_age_s"].as<int>());
-    TEST_ASSERT_EQUAL_STRING("downloading", doc["phase"].as<const char*>());
-    TEST_ASSERT_EQUAL(42, doc["progress"].as<int>());
+    TEST_ASSERT_EQUAL_STRING("maverick1982/esp32-nut", doc["repo"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("esp32-nut-{tag}-esp32-s3-standard-ota.bin",
+                             doc["ota_asset_template"].as<const char*>());
     TEST_ASSERT_TRUE(doc["auto_check"].as<bool>());
 }
 
-void test_update_status_json_never_checked(void) {
-    UpdateStatus s = updateStatus();
-    s.latest = "";
-    s.asset_name = "";
-    s.checked = false;
-    s.phase = UpdatePhase::Idle;
-    JsonDocument doc;
-    deserializeJson(doc, WebApiJson::updateStatusJson(s).c_str());
-    TEST_ASSERT_FALSE(doc["available"].as<bool>());
-    TEST_ASSERT_FALSE(doc["installable"].as<bool>());
-    TEST_ASSERT_TRUE(doc["checked_age_s"].isNull());
-    TEST_ASSERT_EQUAL_STRING("idle", doc["phase"].as<const char*>());
-
-    UpdateStatus dev = updateStatus();
-    dev.current = "dev";
-    deserializeJson(doc, WebApiJson::updateStatusJson(dev).c_str());
-    TEST_ASSERT_FALSE(doc["available"].as<bool>());
-    TEST_ASSERT_FALSE(doc["installable"].as<bool>());
+void test_update_info_json_dev(void) {
+    JsonDocument doc = updateInfo("dev", "-esp32-s3-standard", true);
+    TEST_ASSERT_EQUAL_STRING("dev", doc["current"].as<const char*>());
     TEST_ASSERT_FALSE(doc["release_build"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("esp32-nut-{tag}-esp32-s3-standard-ota.bin",
+                             doc["ota_asset_template"].as<const char*>());
 }
 
-void test_update_summary_json(void) {
+void test_update_info_json_no_release_files(void) {
+    JsonDocument doc = updateInfo("v1.18.0", nullptr, true);
+    TEST_ASSERT_TRUE(doc["ota_asset_template"].is<const char*>());
+    TEST_ASSERT_EQUAL_STRING("", doc["ota_asset_template"].as<const char*>());
+}
+
+void test_update_info_json_auto_check_off(void) {
+    JsonDocument doc = updateInfo("v1.18.0-rc1", "-esp32-p4-eth", false);
+    TEST_ASSERT_FALSE(doc["auto_check"].as<bool>());
+    TEST_ASSERT_TRUE(doc["release_build"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("esp32-nut-{tag}-esp32-p4-eth-ota.bin", doc["ota_asset_template"].as<const char*>());
+}
+
+// US-152: diagnostics.task_stack_free of /api/system-status
+static void taskStacks(TaskStackReading r[TASK_STACKS_COUNT], bool log_out) {
+    const uint32_t free_bytes[TASK_STACKS_COUNT] = {9876, 2100, 5200, 2500, 1500};
+    for (size_t i = 0; i < TASK_STACKS_COUNT; i++) {
+        r[i].name = TASK_STACKS_WATCHED[i];
+        r[i].present = true;
+        r[i].free_bytes = free_bytes[i];
+    }
+    r[4].present = log_out;
+}
+
+void test_task_stacks_json_all_present(void) {
+    TaskStackReading r[TASK_STACKS_COUNT];
+    taskStacks(r, true);
     JsonDocument doc;
-    WebApiJson::updateSummaryJson(doc.to<JsonObject>(), updateStatus());
-    TEST_ASSERT_TRUE(doc["available"].as<bool>());
-    TEST_ASSERT_EQUAL_STRING("v1.17.0", doc["latest"].as<const char*>());
-    UpdateStatus same = updateStatus();
-    same.current = "v1.17.0";
-    WebApiJson::updateSummaryJson(doc.to<JsonObject>(), same);
-    TEST_ASSERT_FALSE(doc["available"].as<bool>());
+    WebApiJson::taskStacksJson(doc.to<JsonObject>(), r, TASK_STACKS_COUNT);
+    TEST_ASSERT_EQUAL(5, doc.as<JsonObject>().size());
+    TEST_ASSERT_EQUAL_UINT32(9876, doc["loopTask"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(2100, doc["ups_poll"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(5200, doc["USB HID Host"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(2500, doc["usb_host_events"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(1500, doc["log_out"].as<uint32_t>());
+}
+
+void test_task_stacks_json_leaves_out_absent_tasks(void) {
+    TaskStackReading r[TASK_STACKS_COUNT];
+    taskStacks(r, false);
+    JsonDocument doc;
+    WebApiJson::taskStacksJson(doc.to<JsonObject>(), r, TASK_STACKS_COUNT);
+    TEST_ASSERT_EQUAL(4, doc.as<JsonObject>().size());
+    TEST_ASSERT_TRUE(doc["log_out"].isNull());
+    TEST_ASSERT_EQUAL_UINT32(9876, doc["loopTask"].as<uint32_t>());
+}
+
+void test_task_stacks_json_none_present(void) {
+    TaskStackReading r[TASK_STACKS_COUNT];
+    taskStacks(r, false);
+    for (size_t i = 0; i < TASK_STACKS_COUNT; i++) r[i].present = false;
+    JsonDocument doc;
+    WebApiJson::taskStacksJson(doc.to<JsonObject>(), r, TASK_STACKS_COUNT);
+    TEST_ASSERT_TRUE(doc.is<JsonObject>());
+    TEST_ASSERT_EQUAL(0, doc.as<JsonObject>().size());
+}
+
+// US-156: heap figures and failed allocations in "diagnostics"
+void test_mem_diag_json_without_failures(void) {
+    MemDiagData m;
+    m.heap_free = 129900;
+    m.heap_min_free = 118200;
+    m.heap_largest_block = 65524;
+    m.heap_total = 302000;
+    JsonDocument doc;
+    WebApiJson::memDiagJson(doc.to<JsonObject>(), m);
+    TEST_ASSERT_EQUAL_UINT32(129900, doc["heap_free"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(118200, doc["heap_min_free"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(65524, doc["heap_largest_block"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(302000, doc["heap_total"].as<uint32_t>());
+    TEST_ASSERT_EQUAL(1, doc["alloc_failed"].as<JsonObject>().size());
+    TEST_ASSERT_EQUAL_UINT32(0, doc["alloc_failed"]["count"].as<uint32_t>());
+}
+
+void test_mem_diag_json_with_failures_and_previous_boot(void) {
+    MemDiagData m;
+    alloc_fail_note(&m.current, 4096, 0x0804, "ups_poll", 12);
+    alloc_fail_note(&m.current, 8388608, 0x1800, "loopTask", 70);
+    m.has_previous = true;
+    alloc_fail_note(&m.previous, 65536, 0x1800, "async_tcp", 110);
+    JsonDocument doc;
+    WebApiJson::memDiagJson(doc.to<JsonObject>(), m);
+    JsonObject failed = doc["alloc_failed"];
+    TEST_ASSERT_EQUAL_UINT32(2, failed["count"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(8388608, failed["last"]["size"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_STRING("0x00001800", failed["last"]["caps"]);
+    TEST_ASSERT_EQUAL_STRING("loopTask", failed["last"]["task"]);
+    TEST_ASSERT_EQUAL_UINT32(70, failed["last"]["uptime_s"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(1, failed["previous_boot"]["count"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(65536, failed["previous_boot"]["last"]["size"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_STRING("async_tcp", failed["previous_boot"]["last"]["task"]);
+    TEST_ASSERT_EQUAL_UINT32(110, failed["previous_boot"]["last"]["uptime_s"].as<uint32_t>());
+}
+
+void test_mem_diag_json_previous_boot_only(void) {
+    MemDiagData m;
+    m.has_previous = true;
+    alloc_fail_note(&m.previous, 100, 0x4, "ipc0", 3);
+    JsonDocument doc;
+    WebApiJson::memDiagJson(doc.to<JsonObject>(), m);
+    TEST_ASSERT_EQUAL_UINT32(0, doc["alloc_failed"]["count"].as<uint32_t>());
+    TEST_ASSERT_TRUE(doc["alloc_failed"]["last"].isNull());
+    TEST_ASSERT_EQUAL_STRING("0x00000004", doc["alloc_failed"]["previous_boot"]["last"]["caps"]);
 }
 
 void test_update_settings_body(void) {
@@ -2691,31 +3119,22 @@ void test_update_settings_body(void) {
     TEST_ASSERT_EQUAL_STRING("{\"error\":\"Invalid request\"}", out.c_str());
 }
 
-// US-142: POST /api/system/restart is refused only while a firmware update writes the flash
+// US-142: POST /api/system/restart is refused only while a firmware upload writes the flash
 void test_restart_allowed_when_idle(void) {
-    TEST_ASSERT_NULL(WebApiJson::restartBlockedReason(false, UpdatePhase::Idle));
-    TEST_ASSERT_NULL(WebApiJson::restartBlockedReason(false, UpdatePhase::Checking));
-    TEST_ASSERT_NULL(WebApiJson::restartBlockedReason(false, UpdatePhase::Failed));
-}
-
-void test_restart_blocked_while_downloading(void) {
-    TEST_ASSERT_EQUAL_STRING("A firmware update is in progress",
-                             WebApiJson::restartBlockedReason(false, UpdatePhase::Downloading));
-    TEST_ASSERT_EQUAL_STRING("A firmware update is in progress",
-                             WebApiJson::restartBlockedReason(false, UpdatePhase::Restarting));
+    TEST_ASSERT_NULL(WebApiJson::restartBlockedReason(false));
 }
 
 void test_restart_blocked_during_upload(void) {
-    TEST_ASSERT_EQUAL_STRING("A firmware update is in progress",
-                             WebApiJson::restartBlockedReason(true, UpdatePhase::Idle));
-    TEST_ASSERT_EQUAL_STRING("A firmware update is in progress",
-                             WebApiJson::restartBlockedReason(true, UpdatePhase::Failed));
+    TEST_ASSERT_EQUAL_STRING("A firmware update is in progress", WebApiJson::restartBlockedReason(true));
 }
 
 int main(int argc, char **argv) {
     UNITY_BEGIN();
     RUN_TEST(test_overrides_json_with_ups_values);
     RUN_TEST(test_overrides_json_without_ups);
+    RUN_TEST(test_overrides_json_ignorelb_methods);
+    RUN_TEST(test_overrides_json_ignorelb_unknown_without_ups);
+    RUN_TEST(test_ignorelb_body);
     RUN_TEST(test_ups_vars_estimate_custom_watts);
     RUN_TEST(test_ups_vars_estimate_custom_va);
     RUN_TEST(test_ups_vars_estimate_ups_watts);
@@ -2739,11 +3158,14 @@ int main(int argc, char **argv) {
     RUN_TEST(test_api_null_host);
     RUN_TEST(test_api_disconnected_host);
     RUN_TEST(test_api_connected_host_with_data);
+    RUN_TEST(test_is_json_number);
+    RUN_TEST(test_ups_vars_leading_zero_values_stay_strings);
     RUN_TEST(test_api_disconnected_without_unsupported_text);
     RUN_TEST(test_api_disconnected_with_unsupported_text);
     RUN_TEST(test_api_connected_ignores_unsupported_text);
     RUN_TEST(test_ups_status_disconnected);
     RUN_TEST(test_ups_status_unsupported_qx);
+    RUN_TEST(test_ups_status_unsupported_serial);
     RUN_TEST(test_ups_status_connected_with_model);
     RUN_TEST(test_ups_status_connected_without_model);
     RUN_TEST(test_ups_status_without_model_shows_manufacturer);
@@ -2827,6 +3249,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_board_body_qx_protocol_accepts_known_and_empty);
     RUN_TEST(test_board_body_qx_protocol_rejects_unknown);
     RUN_TEST(test_board_body_qx_novendor);
+    RUN_TEST(test_board_body_qx_one_pack);
     RUN_TEST(test_network_status_wifi_connected);
     RUN_TEST(test_network_status_wifi_connecting);
     RUN_TEST(test_network_status_access_point);
@@ -2839,6 +3262,13 @@ int main(int argc, char **argv) {
     RUN_TEST(test_hostname_body_missing_or_not_a_string);
     RUN_TEST(test_hostname_body_invalid_name);
     RUN_TEST(test_hostname_json);
+    RUN_TEST(test_static_ip_body_valid);
+    RUN_TEST(test_static_ip_body_secondary_dns_optional);
+    RUN_TEST(test_static_ip_body_enabled_missing_or_not_a_bool);
+    RUN_TEST(test_static_ip_body_disabled_keeps_the_saved_values);
+    RUN_TEST(test_static_ip_body_invalid_field);
+    RUN_TEST(test_static_ip_json);
+    RUN_TEST(test_static_ip_json_paused);
     RUN_TEST(test_eth_spi_json_off);
     RUN_TEST(test_eth_spi_json_active);
     RUN_TEST(test_eth_spi_json_fallback_with_reason);
@@ -2857,6 +3287,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_eth_spi_body_forbidden_pin_wins_over_a_valid_mode);
     RUN_TEST(test_eth_spi_json_active_without_connection);
     RUN_TEST(test_eth_spi_body_us126_overload_ignores_the_mode);
+    RUN_TEST(test_eth_spi_body_led_pin_allowed_with_a_warning);
+    RUN_TEST(test_board_json_without_led_when_the_w5500_takes_its_pin);
     RUN_TEST(test_network_links_with_w5500);
     RUN_TEST(test_remote_log_json);
     RUN_TEST(test_remote_log_body_full_update);
@@ -2867,6 +3299,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_log_defaults);
     RUN_TEST(test_time_json_with_time);
     RUN_TEST(test_time_json_without_time);
+    RUN_TEST(test_clock_status_json_with_time);
+    RUN_TEST(test_clock_status_json_without_time);
+    RUN_TEST(test_clock_status_json_zone_utc_with_time);
     RUN_TEST(test_time_json_zones);
     RUN_TEST(test_time_body_full_update);
     RUN_TEST(test_time_body_partial_keeps_the_rest);
@@ -2878,12 +3313,18 @@ int main(int argc, char **argv) {
     RUN_TEST(test_time_json_disabled_has_no_server_fields);
     RUN_TEST(test_time_body_dhcp);
     RUN_TEST(test_diag_read_json_states);
-    RUN_TEST(test_update_status_json);
-    RUN_TEST(test_update_status_json_never_checked);
-    RUN_TEST(test_update_summary_json);
+    RUN_TEST(test_update_info_json);
+    RUN_TEST(test_update_info_json_dev);
+    RUN_TEST(test_update_info_json_no_release_files);
+    RUN_TEST(test_update_info_json_auto_check_off);
+    RUN_TEST(test_task_stacks_json_all_present);
+    RUN_TEST(test_task_stacks_json_leaves_out_absent_tasks);
+    RUN_TEST(test_task_stacks_json_none_present);
+    RUN_TEST(test_mem_diag_json_without_failures);
+    RUN_TEST(test_mem_diag_json_with_failures_and_previous_boot);
+    RUN_TEST(test_mem_diag_json_previous_boot_only);
     RUN_TEST(test_update_settings_body);
     RUN_TEST(test_restart_allowed_when_idle);
-    RUN_TEST(test_restart_blocked_while_downloading);
     RUN_TEST(test_restart_blocked_during_upload);
     return UNITY_END();
 }

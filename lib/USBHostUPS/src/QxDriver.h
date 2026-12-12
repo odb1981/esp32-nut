@@ -7,6 +7,7 @@
 #include <vector>
 #include "IUPSDriver.h"
 #include "IQxHostPort.h"
+#include "QxTransport.h"
 #include "QxUsbTransport.h"
 #include "QxExchangeLog.h"
 #include "QxProbe.h"
@@ -22,8 +23,8 @@
  * attach of a Q* UPS whose USB transport is ported.
  *
  * It implements the protocol-neutral core of IUPSDriver (hid() == nullptr) on top of one
- * QxUsbTransport, with the protocol detection of QxProber, the walk of QxEngine and the
- * commands of QxControl. Every poll() is one step and sends at most one Q* command (two for
+ * QxTransport (USB or serial, ADR 0014), with the protocol detection of QxProber, the walk
+ * of QxEngine and the commands of QxControl. Every poll() is one step and sends at most one Q* command (two for
  * a claim), so the poll task waits at most qxStepBoundMs() of the transport.
  *
  * No lock is held during a command (ADR 0008): engine and prober write into a shadow
@@ -35,7 +36,7 @@
  */
 class QxDriver : public IUPSDriver {
 public:
-    QxDriver(std::unique_ptr<QxUsbTransport> transport, IQxHostPort& host, uint16_t vid, uint16_t pid,
+    QxDriver(std::unique_ptr<QxTransport> transport, IQxHostPort& host, uint16_t vid, uint16_t pid,
              const QxSubdriver* const* list = QX_SUBDRIVER_LIST);
     ~QxDriver() override;
 
@@ -54,8 +55,9 @@ public:
     const QxDriver* qx() const override { return this; }
 
     // --- Q* extension -------------------------------------------------------------------
-    // The protocol and novendor settings of Board Settings (US-138, protocol/novendor of
-    // ups.conf): protocol nullptr or "" for the automatic detection. Before setup() or the
+    // The protocol, novendor and battery_voltage_reports_one_pack settings of Board Settings
+    // (US-138, US-153, same options of ups.conf): protocol nullptr or "" for the automatic
+    // detection. Before setup() or the
     // first poll() it only stores them; afterwards the detection starts again with them and
     // the values of the previous protocol are dropped. Poll task (or before setup()).
     void configure(const char* protocol, const QxOptions& options);
@@ -90,6 +92,8 @@ private:
     };
 
     static void logThunk(void* ctx, const char* level, const char* text);
+    // The clock of the transport, for the length of the probing attempts
+    static uint32_t clockThunk(void* ctx);
     // Makes data equal to the shadow, under the host lock, when the shadow changed
     void publish(UPSData& data);
     void stepPolling(uint32_t now);
@@ -98,8 +102,10 @@ private:
     void dropProtocolValues(const char* from, const char* to);
     // Removes from the shadow every key except driver.name, ups.vendorid and ups.productid
     void dropValuesExceptIdentity();
+    // The System Log lines of qx_initbattery() about the battery values (US-153)
+    void logBattery();
 
-    std::unique_ptr<QxUsbTransport> _transport;
+    std::unique_ptr<QxTransport> _transport;
     IQxHostPort& _host;
     uint16_t _vid;
     uint16_t _pid;
@@ -110,6 +116,7 @@ private:
     uint32_t _publishedWrites = UINT32_MAX; // _shadow.writes() at the last publish
     QxExchangeLog _exchanges;               // written under the host lock
     std::vector<const UPSCommandInfo*> _commands; // written under the host lock
+    QxBatteryInfo _battery; // batteryInfo() of the last init, written under the host lock (US-153)
 
     State _state = State::Probing;
     bool _firstWalkDone = false;

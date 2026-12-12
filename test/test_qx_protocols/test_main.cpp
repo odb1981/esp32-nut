@@ -156,6 +156,9 @@ void test_table_row_counts(void) {
     // US-138: the zinto rows plus BL
     QxEngine h(QX_HUNNOX, t);
     TEST_ASSERT_EQUAL_UINT(35, h.rowCount());
+    // #169: voltronic_qs_hex_qx2nut[] without its two commented-out reserved rows
+    QxEngine qh(QX_VOLTRONIC_QS_HEX, t);
+    TEST_ASSERT_EQUAL_UINT(26, qh.rowCount());
 }
 
 // --- US-134: mustek, megatec/old, zinto, innovatae ---------------------------------------
@@ -351,8 +354,8 @@ void test_innovatae_nak_rejected(void) {
 
 // subdriver_list[] of nutdrv_qx.c:95-117 restricted to the ported protocols
 void test_subdriver_list_order(void) {
-    const char* expected[] = { "Mustek 0.08", "Megatec/old 0.08", "Megatec 0.10", "Zinto 0.07",
-                               "Hunnox 0.03", "INNOVATAE 0.01", "Q1 0.08" };
+    const char* expected[] = { "Voltronic 0.15", "Voltronic-QS-Hex 0.12", "Mustek 0.08", "Megatec/old 0.08",
+                               "Megatec 0.10", "Zinto 0.07", "Hunnox 0.03", "INNOVATAE 0.01", "Q1 0.08" };
     size_t n = sizeof(expected) / sizeof(expected[0]);
     for (size_t i = 0; i < n; i++) {
         TEST_ASSERT_NOT_NULL(QX_SUBDRIVER_LIST[i]);
@@ -387,7 +390,8 @@ void test_protocol_name_match(void) {
 
 // US-138: the names of Board Settings, in the order of the list
 void test_protocol_names_in_list_order(void) {
-    const char* expected[] = { "mustek", "megatec/old", "megatec", "zinto", "hunnox", "innovatae", "q1" };
+    const char* expected[] = { "voltronic", "voltronic-qs-hex", "mustek", "megatec/old", "megatec", "zinto",
+                               "hunnox", "innovatae", "q1" };
     char name[QX_PROTOCOL_NAME_MAX];
     size_t i = 0;
     for (const QxSubdriver* const* s = QX_SUBDRIVER_LIST; *s; s++, i++) {
@@ -411,9 +415,21 @@ void test_find_protocol(void) {
     TEST_ASSERT_TRUE(qxFindProtocol("megatec") == &QX_MEGATEC);
     TEST_ASSERT_TRUE(qxFindProtocol("q1") == &QX_Q1);
     TEST_ASSERT_NULL(qxFindProtocol("megatec-old"));
-    TEST_ASSERT_NULL(qxFindProtocol("voltronic"));
+    TEST_ASSERT_TRUE(qxFindProtocol("voltronic") == &QX_VOLTRONIC);
+    TEST_ASSERT_NULL(qxFindProtocol("voltronic-qs"));
+    TEST_ASSERT_TRUE(qxFindProtocol("Voltronic-QS-Hex") == &QX_VOLTRONIC_QS_HEX);
     TEST_ASSERT_NULL(qxFindProtocol(""));
     TEST_ASSERT_NULL(qxFindProtocol(nullptr));
+}
+
+// #169: the name Board Settings saves (qxProtocolName() into QX_PROTOCOL_NAME_MAX) finds its
+// protocol again, for every protocol of the list
+void test_saved_protocol_names_find_their_protocol(void) {
+    for (const QxSubdriver* const* s = QX_SUBDRIVER_LIST; *s; s++) {
+        char name[QX_PROTOCOL_NAME_MAX];
+        qxProtocolName(**s, name, sizeof(name));
+        TEST_ASSERT_TRUE_MESSAGE(qxFindProtocol(name) == *s, (*s)->name);
+    }
 }
 
 // --- Status (blazer_process_status_bits) -------------------------------------------------
@@ -664,10 +680,30 @@ void test_delay_ranges(void) {
 
 // --- dfl guard: the formats are passed to snprintf ---------------------------------------
 
+// "%d", "%03d", "%ld": one int or long conversion
+static bool intFormat(const char* f) {
+    if (f[0] != '%') return false;
+    const char* p = f + 1;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p == 'l') p++;
+    return p[0] == 'd' && p[1] == '\0';
+}
+
+// "PM-%s": text around one string conversion
+static bool stringFormat(const char* f) {
+    const char* s = strstr(f, "%s");
+    return s && strchr(f, '%') == s && !strchr(s + 2, '%');
+}
+
 static bool dflAllowed(const QxItem& it) {
     const char* f = it.dfl;
     if (!f || strcmp(f, "%s") == 0 || strcmp(f, "%f") == 0) return true;
     if (it.qxflags & QX_FLAG_ABSENT) return strchr(f, '%') == nullptr;
+    // voltronic: a preprocess that formats an int with dfl (voltronic_batt_numb(),
+    // voltronic_phase(): snprintf_dynamic(value, valuelen, item->dfl, "%d", ...)); the engine
+    // itself uses dfl only for rows without preprocess. Voltronic-QS-Hex: "%ld" of
+    // voltronic_qs_hex_load(), "PM-%s" of voltronic_qs_hex_protocol()
+    if (it.preprocess && (intFormat(f) || stringFormat(f))) return true;
     // %.Nf
     if (f[0] != '%' || f[1] != '.') return false;
     const char* p = f + 2;
@@ -708,6 +744,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_protocol_name_match);
     RUN_TEST(test_protocol_names_in_list_order);
     RUN_TEST(test_find_protocol);
+    RUN_TEST(test_saved_protocol_names_find_their_protocol);
     RUN_TEST(test_status_on_battery);
     RUN_TEST(test_status_on_battery_low);
     RUN_TEST(test_status_boost);

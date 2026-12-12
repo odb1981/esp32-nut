@@ -338,13 +338,68 @@ uint16_t hid_host_device_get_ep_in_mps(hid_host_device_handle_t hid_dev_handle);
  *        owned by the USB Host stack.
  *
  * Nothing but its late callback clears it: EP0 cannot be halted or flushed by a client
- * and the HCD has no transfer timeout (ADR 0008). An interface stop/start does not help.
+ * through the public API and the HCD has no transfer timeout (ADR 0008). An interface
+ * stop/start does not help; the EP0 cancel of US-157 (Ep0Cancel) brings the callback.
  *
  * @param[in] hid_dev_handle HID device handle.
  *
  * @return true if the control pipe is stuck, false otherwise or if hid_dev_handle is invalid
  */
 bool hid_host_device_ctrl_stuck(hid_host_device_handle_t hid_dev_handle);
+
+/**
+ * @brief [esp32-nut, issue 163] How the last IN transfer of the interface failed.
+ *
+ * Meant for the TRANSFER_ERROR callback, which runs right after the failure is recorded.
+ *
+ * @param[in]  hid_dev_handle HID device handle.
+ * @param[out] bytes          actual_num_bytes of the failed transfer (may be NULL).
+ *
+ * @return usb_transfer_status_t of the failed transfer, -(esp_err_t) when its re-submit
+ *         failed, 0 if nothing failed yet or hid_dev_handle is invalid
+ */
+int hid_host_device_get_in_error(hid_host_device_handle_t hid_dev_handle, int *bytes);
+
+/**
+ * @brief [esp32-nut, issue 163] usb_transfer_status_t of the last control transfer of the
+ *        device that ended with ESP_FAIL (a status other than COMPLETED, STALL, OVERFLOW).
+ *
+ * @return the status, or 0 if none failed that way or hid_dev_handle is invalid
+ */
+int hid_host_device_get_last_ctrl_status(hid_host_device_handle_t hid_dev_handle);
+
+/**
+ * @brief [esp32-nut, US-157] USB device handle and interrupt IN endpoint address of the
+ *        interface.
+ *
+ * Ep0Cancel uses them to find the EP0 default pipe of the device and to check the
+ * device_t layout of the USBH before canceling a stuck control transfer (ADR 0008).
+ *
+ * @param[in] hid_dev_handle HID device handle.
+ * @param[out] dev_hdl USB device handle of the parent device.
+ * @param[out] ep_in bEndpointAddress of the interrupt IN endpoint.
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_ERR_INVALID_ARG if an argument is NULL or hid_dev_handle is invalid
+ *      - ESP_ERR_INVALID_STATE if the interface has no parent device or no interrupt IN
+ */
+esp_err_t hid_host_device_get_usb_ids(hid_host_device_handle_t hid_dev_handle,
+                                      usb_device_handle_t *dev_hdl, uint8_t *ep_in);
+
+#if defined(NUT_TEST_EP0_CANCEL) && NUT_TEST_EP0_CANCEL
+/**
+ * @brief [esp32-nut, US-157] Test build only: hook called by every control transfer right
+ *        after its submit, on the requesting task, with the device lock held.
+ */
+typedef void (*hid_host_test_ctrl_hook_t)(usb_device_handle_t dev_hdl);
+void hid_host_test_set_after_ctrl_submit(hid_host_test_ctrl_hook_t hook);
+/**
+ * @brief [esp32-nut, US-157] Test build only: usb_transfer_status_t of the last control
+ *        transfer that ran with the hook set, -1 if it timed out.
+ */
+int hid_host_test_last_ctrl_status(void);
+#endif
 
 /**
  * @brief [esp32-nut, review M5] Read a string descriptor of the device (GET_DESCRIPTOR on EP0).
@@ -385,6 +440,43 @@ esp_err_t hid_host_device_get_string_indices(hid_host_device_handle_t hid_dev_ha
  */
 uint8_t *hid_host_get_report_descriptor(hid_host_device_handle_t hid_dev_handle,
                                         size_t *report_desc_len);
+
+/**
+ * @brief [esp32-nut, issue 195] Get the HID report descriptor, requested with the given
+ * length instead of wReportDescriptorLength (rdlens[] of NUT libusb1.c).
+ *
+ * A descriptor already read is returned as it is, whatever the length. An answer shorter
+ * than the length is accepted with the bytes received.
+ *
+ * @param[in] hid_dev_handle HID device handle.
+ * @param[in] length wLength of the request, at most 2048.
+ * @param[out] report_desc_len Bytes received. Must not be NULL.
+ *
+ * @return Pointer to the report descriptor, or NULL when the request failed
+ */
+uint8_t *hid_host_get_report_descriptor_with_length(hid_host_device_handle_t hid_dev_handle,
+                                                    uint16_t length, size_t *report_desc_len);
+
+/**
+ * @brief [esp32-nut, issue 195] wReportDescriptorLength of the HID descriptor in the
+ * configuration descriptor (NUT libusb1.c method 2).
+ *
+ * @return The length, 0 when the handle is invalid
+ */
+uint16_t hid_host_get_report_descriptor_size(hid_host_device_handle_t hid_dev_handle);
+
+/**
+ * @brief [esp32-nut, issue 195] Report descriptor length from the HID descriptor read with
+ * GET_DESCRIPTOR, type 0x21, 9 bytes (NUT libusb1.c method 1).
+ *
+ * @param[in] hid_dev_handle HID device handle, opened and not started or started.
+ * @param[out] length Bytes 7-8 of the HID descriptor.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_SIZE when fewer than 9 bytes came back,
+ *         or the error of the control transfer
+ */
+esp_err_t hid_host_get_hid_descriptor_report_length(hid_host_device_handle_t hid_dev_handle,
+                                                    uint16_t *length);
 
 
 /**

@@ -7,11 +7,13 @@
 #include "board/board_settings.h"
 #include "board/eth_spi_settings.h"
 #include "core/auto_shutdown.h"
+#include "core/task_stacks.h"
+#include "core/mem_diag_data.h"
 #include "NetLinkInfo.h"
+#include "StaticIp.h"
 #include "NutOverrides.h"
 #include "NUTServer.h"
 #include "SyslogSettings.h"
-#include "UpdateStatus.h"
 #include "SyslogStatus.h"
 #include "TimeSettings.h"
 #include "TimeStatus.h"
@@ -59,6 +61,9 @@ public:
     // unit: "W"|"VA", factor: 1|0.6}. Assente con potenza misurata o calcolata dal driver,
     // senza stima o con UPS scollegato
     static String generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides = nullptr);
+    // Vero se il valore è un numero JSON valido, scritto così com'è da generateUpsVars;
+    // altrimenti (zeri iniziali come "0665", "5.", ".5", "-") va come stringa (#180)
+    static bool isJsonNumber(const String& v);
     // Catalogo dei comandi supportati dall'UPS (US-059, US-062):
     // {"connected", "commands": [{name, description, destructive}]}
     // Nessun blocco in Access Point (US-068): la conferma dei distruttivi la chiede la pagina
@@ -106,7 +111,14 @@ public:
     // "max_description_length", "overrides": [{key, value, description, ups_value}]}.
     // ups_value è il valore reale dell'UPS per la chiave (per device.mfr/model/serial quello
     // di ups.*), null se l'UPS non la fornisce o non è connesso
-    static String nutOverridesJson(const std::vector<NutOverride>& list, IUpsSource* usb_ups);
+    // US-158: anche "ignorelb": {"on", "method": "charge"|"runtime"|"charge+runtime"|"none"|
+    // "unknown", "missing": [chiavi delle due coppie assenti]}; "unknown" (e missing vuoto)
+    // con l'UPS scollegato
+    static String nutOverridesJson(const std::vector<NutOverride>& list, IUpsSource* usb_ups,
+                                   bool ignorelb = false);
+    // POST /api/nut/ignorelb: {"on": bool}. 0 con on compilato, altrimenti 400
+    // {"error":"Invalid request"}
+    static int checkIgnoreLbBody(const String& body, bool& on, String& response);
     // POST /api/nut/overrides: {"overrides": [{key, value, description?}]} sostituisce la
     // lista. 0 con next compilato; body oltre MAX_OVERRIDES_BODY_LENGTH, JSON non valido,
     // overrides non array o voce senza key/value stringa (description, se c'è, stringa) →
@@ -140,13 +152,15 @@ public:
     // "usb":{"ports":[{id,label}],"port"},"auto_shutdown":{on,available,reason}}; "led"
     // absent on a board without LED. US-114: reason "no_ups" / "no_command", absent when
     // available. US-138: "qx":{"protocol","novendor","protocols":[names in probing order],
-    // "detected"} only with qx (a Q* driver bound); protocol "" = automatic
+    // "detected"} only with qx (a Q* driver bound); protocol "" = automatic. US-153:
+    // "battery_voltage_reports_one_pack" in "qx"
     static String boardSettingsJson(const BoardConfig& board, const BoardSettings& settings,
                                     AutoShutdownAvailability auto_shutdown, const BoardQxInfo* qx = nullptr);
     // POST /api/board: optional led_on (bool), led_level (integer 1-5), usb_port (port id),
     // auto_shutdown (bool, US-114: false always, true only when available), qx_protocol
     // ("" or a protocol name, case-insensitive, saved lower case) and qx_novendor (bool)
-    // (US-138, accepted also without a Q* UPS, never a restart).
+    // (US-138), qx_battery_voltage_reports_one_pack (bool, US-153); the Q* ones are accepted
+    // also without a Q* UPS, never a restart.
     // 0 with next filled and restart true when the USB port changes; otherwise 400
     // {"error"}: "Invalid request", "Invalid LED level", "Invalid USB port",
     // "No status LED on this board", "UPS not connected", "The UPS offers no shutdown command",
@@ -166,6 +180,11 @@ public:
     // "Disconnected". US-132: a recognised but unsupported UPS gives status
     // "Not supported yet" and unsupported = IUpsSource::unsupportedDevice()
     static void upsStatusJson(JsonObject ups, IUpsSource* src);
+    // "time" of GET /api/system-status, for the clock row of the sidebar: synced (the board has
+    // a valid time) and zone (IANA name of the Time settings); with synced also local ("HH:MM" in
+    // that zone) and abbr ("CET"). Without a valid time local and abbr are left out
+    static void clockStatusJson(JsonObject clock, bool synced, const String& zone, const String& local,
+                                const String& abbr);
     // "network.links" of GET /api/config (US-112): the links of the board profile, "wifi"
     // then "ethernet"
     static void networkLinksJson(JsonArray links, const BoardConfig& board);
@@ -174,6 +193,7 @@ public:
 
     // GET /api/network/eth (US-126): {"available":true,"enabled":bool,"pins":{"sck","mosi",
     // "miso","cs","irq","rst"} (null when not set),"strapping":[strapping GPIOs of the board],
+    // "led_pins":[status LED GPIOs of the board, data then power; empty without a LED] (US-171),
     // "status":{"state":
     // "off"|"active"|"fallback","reason":"no_chip"|"no_link"|"no_ip"}}; reason absent when "".
     // US-127: "active" can carry no_link / no_ip too, when the board is on Ethernet without
@@ -182,7 +202,8 @@ public:
                              const char* reason);
     // POST /api/network/eth (US-126): {"enabled": bool, "pins": {"sck": n|null, ...}}, a pin
     // missing or null is not set. 0 with next filled, restart = next != current and
-    // response = {"success":true,"restart":bool,"warnings":["GPIO 3 is a strapping pin..."]};
+    // response = {"success":true,"restart":bool,"warnings":["GPIO 3 is a strapping pin...",
+    // then "GPIO 48 is a status LED pin..." (US-171)]};
     // otherwise 400 {"error"}: "Invalid request" (enabled missing or not bool, pins not an
     // object, a pin neither integer nor null) or the message of checkEthSpiSettings()
     static int checkEthSpiBody(JsonVariantConst body, const BoardConfig& board, const EthSpiSettings& current,
@@ -214,21 +235,41 @@ public:
     // ("" for the default), "default": default name of the link}
     static void hostnameJson(JsonObject out, const String& in_use, const String& saved, const String& def);
 
+    // POST /api/network/static-ip (US-162): {"enabled":bool,"ip","mask","gateway","dns1"[,"dns2"]}
+    // with dotted IPv4 strings. 0 with next filled. "enabled" missing or not a bool → 400
+    // {"error":"Invalid request"}. enabled:false keeps the saved addresses (next = saved, off)
+    // and ignores the other fields. enabled:true: a field that is not a valid address, or a
+    // rule of StaticIp::validate, → 400 {"error": StaticIp::errorMessage, "field": "ip"|"mask"|
+    // "gateway"|"dns1"|"dns2"}; dns2 may be missing or "". next is untouched on an error
+    static int checkStaticIpBody(JsonVariantConst body, const StaticIpConfig& saved, StaticIpConfig& next,
+                                 String& response);
+    // "network.static_ip" of GET /api/config (US-162): {"enabled","ip","mask","gateway","dns1",
+    // "dns2","paused"}, "" for an address that is not set. paused: the static IP is saved but
+    // this session does not use it (double reset, US-163)
+    static void staticIpJson(JsonObject out, const StaticIpConfig& config, bool paused = false);
+
     // GET /api/logging (US-116): {"syslog":{enabled,host,port,protocol,facility,
     // min_level,rate},"status":{"syslog":{state,target,error,sent,failed,rate_limited,
     // not_ready}},"options":{protocols,facilities,levels,rate_min,rate_max}}
-    // GET /api/update: {"current","latest","available","installable","release_build","release_url",
-    // "asset":{"name","size","verified"},"checked","last_check_ok","checked_age_s",
-    // "error","phase","progress","auto_check"}
-    static String updateStatusJson(const UpdateStatus& s);
-    // Dashboard part of /api/system-status: {"available","latest"}
-    static void updateSummaryJson(JsonObject out, const UpdateStatus& s);
+    // GET /api/update (US-155): {"current","release_build","repo","ota_asset_template",
+    // "auto_check"}. What the browser needs to compare with the latest GitHub release:
+    // ota_asset_template is the release file of this board with "{tag}" in place of the tag,
+    // "" when the build has no release files (asset_suffix null)
+    static String updateInfoJson(const char* current, const char* repo, const char* asset_suffix,
+                                 bool auto_check);
+    // "task_stack_free" of the diagnostics of /api/system-status (US-152): {"<task>": bytes},
+    // minimum free stack since the task started; a task that does not exist is left out
+    static void taskStacksJson(JsonObject out, const TaskStackReading* r, size_t n);
+    // Heap figures and failed allocations (US-156), written into the "diagnostics" object of
+    // /api/system-status: heap_free, heap_min_free, heap_largest_block, heap_total and
+    // "alloc_failed" {count, last?, previous_boot?}. Same keys as the "memory" object of the
+    // USB export (UsbDiagJson)
+    static void memDiagJson(JsonObject out, const MemDiagData& m);
     // POST /api/update/settings {"auto_check":bool}: 0, or 400 with {"error"}
     static int checkUpdateSettingsBody(JsonVariantConst body, bool& auto_check, String& response);
     // POST /api/system/restart (US-142): nullptr when the board can restart now, otherwise
-    // the message of the 409. A firmware upload in progress, or an online update that is
-    // writing the flash or already restarting, blocks it
-    static const char* restartBlockedReason(bool upload_running, UpdatePhase phase);
+    // the message of the 409. A firmware upload in progress blocks it
+    static const char* restartBlockedReason(bool upload_running);
 
     static String remoteLogJson(const SyslogSettings& syslog, const SyslogStatus& status);
     // POST /api/logging: {"syslog":{...}} with any of the fields above; the others keep

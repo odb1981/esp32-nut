@@ -10,6 +10,7 @@
 #include "ChunkWriter.h"
 #include "UsbDiagJson.h"
 #include "UsbDiagSnapshot.h"
+#include "WebApiJson.h"
 
 // Export senza JsonDocument (US-096): UsbDiagJson::write() deve produrre gli stessi byte di
 // serializeJsonPretty del documento che costruiva USBHostUPS::buildUSBDiagnostics()
@@ -64,6 +65,8 @@ static void buildReferenceDoc(const UsbDiagSnapshot& s, JsonDocument& doc, bool 
     link["input_recoveries"] = s.input_recoveries;
     link["input_watchdog"] = s.input_watchdog;
     link["port_cycles"] = s.port_cycles;
+    link["port_off_refused"] = s.port_off_refused;
+    link["ep0_cancels"] = s.ep0_cancels; // US-157, after port_off_refused
     link["incomplete_input_reports"] = s.incomplete_input_reports;
     link["ep_in_mps"] = s.ep_in_mps;
 
@@ -233,6 +236,18 @@ void test_input_watchdog_flag(void) {
     TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"input_watchdog\": false") != std::string::npos);
 }
 
+// US-159: link.port_off_refused, the power offs refused by ESP-IDF, right after port_cycles
+void test_port_off_refused_after_port_cycles(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.port_cycles = 3;
+    s.port_off_refused = 2;
+    assertSameAsReference(s);
+    std::string got = writeChunked(s, 64);
+    TEST_ASSERT_TRUE(got.find("\"port_cycles\": 3,\r\n    \"port_off_refused\": 2,") != std::string::npos);
+    s.port_off_refused = 0;
+    TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"port_off_refused\": 0") != std::string::npos);
+}
+
 void test_odd_descriptor_and_line_breaks(void) {
     UsbDiagSnapshot s = baseSnapshot();
     s.descriptor_hex = "0123456789abcdef0123456789abcdef0123456789abcde";  // 47 cifre: due righe e una cifra sola
@@ -260,8 +275,22 @@ void test_numeric_limits(void) {
     s.input_period_ms = UINT32_MAX;
     s.input_recoveries = UINT8_MAX;
     s.port_cycles = UINT32_MAX;
+    s.port_off_refused = UINT32_MAX;
+    s.ep0_cancels = UINT32_MAX;
     s.incomplete_input_reports = UINT32_MAX;
     s.ep_in_mps = UINT16_MAX;
+    assertSameAsReference(s);
+}
+
+// US-157: the EP0 cancels since the boot, after the refused port power offs (US-159)
+void test_ep0_cancels_follow_port_off_refused(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.port_cycles = 3;
+    s.port_off_refused = 2;
+    s.ep0_cancels = 40;
+    std::string got = writeChunked(s, 64);
+    TEST_ASSERT_TRUE(got.find("\"port_cycles\": 3,\r\n    \"port_off_refused\": 2,\r\n    \"ep0_cancels\": 40,\r\n")
+                     != std::string::npos);
     assertSameAsReference(s);
 }
 
@@ -409,6 +438,77 @@ void test_qx_absent_keeps_hid_export(void) {
     TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"qx\"") == std::string::npos);
 }
 
+// US-158: con ignorelb spento l'export resta quello di prima
+void test_low_battery_absent_when_off(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.lb_method = "charge";
+    assertSameAsReference(s);
+    TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"low_battery\"") == std::string::npos);
+}
+
+// US-158: con ignorelb acceso, l'oggetto low_battery dopo export_read con il metodo in uso
+void test_low_battery_when_on(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.ignorelb = true;
+    s.lb_method = "none";
+    std::string got = writeChunked(s, 7);
+    TEST_ASSERT_TRUE(got.find("\"failed\": 0\r\n  },\r\n  \"low_battery\": {\r\n    \"ignorelb\": true,\r\n"
+                              "    \"method\": \"none\"\r\n  },\r\n  \"scenarios\": [") != std::string::npos);
+    s.lb_method = "charge+runtime";
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, writeChunked(s, 64)) == DeserializationError::Ok);
+    TEST_ASSERT_TRUE(doc["low_battery"]["ignorelb"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("charge+runtime", doc["low_battery"]["method"]);
+}
+
+// US-166 (issue #195): senza la lettura del metodo 1 l'export resta quello di prima
+void test_report_descriptor_lengths_absent_by_default(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    assertSameAsReference(s);
+    TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"report_descriptor_lengths\"") == std::string::npos);
+}
+
+static UsbDiagSnapshot ecoflowLengths(int32_t hid) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.report_desc_lengths.hidDescriptorRead = true;
+    s.report_desc_lengths.hidDescriptor = hid;
+    s.report_desc_lengths.configDescriptor = 376;
+    s.report_desc_lengths.requested = 600;
+    s.report_desc_lengths.received = 600;
+    return s;
+}
+
+// US-166: con il metodo 1 letto, l'oggetto dopo report_descriptor_hex e prima di quirks
+void test_report_descriptor_lengths_when_read(void) {
+    UsbDiagSnapshot s = ecoflowLengths(600);
+    const std::string object = "\"report_descriptor_lengths\": {\r\n    \"hid_descriptor\": 600,\r\n"
+                               "    \"config_descriptor\": 376,\r\n    \"requested\": 600,\r\n"
+                               "    \"received\": 600\r\n  },\r\n  \"quirks\": 0";
+    for (size_t cap : BUFFER_SIZES) {
+        std::string got = writeChunked(s, cap);
+        size_t desc = got.find("\"report_descriptor_hex\"");
+        size_t pos = got.find(object);
+        TEST_ASSERT_TRUE(desc != std::string::npos);
+        TEST_ASSERT_TRUE(pos != std::string::npos);
+        TEST_ASSERT_TRUE(desc < pos);
+    }
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, writeChunked(s, 64)) == DeserializationError::Ok);
+    TEST_ASSERT_EQUAL_INT(600, doc["report_descriptor_lengths"]["hid_descriptor"].as<int>());
+    TEST_ASSERT_EQUAL_INT(376, doc["report_descriptor_lengths"]["config_descriptor"].as<int>());
+    TEST_ASSERT_EQUAL_INT(600, doc["report_descriptor_lengths"]["requested"].as<int>());
+    TEST_ASSERT_EQUAL_INT(600, doc["report_descriptor_lengths"]["received"].as<int>());
+}
+
+// US-166: metodo 1 fallito, -1 come nel log di NUT
+void test_report_descriptor_lengths_hid_failed(void) {
+    UsbDiagSnapshot s = ecoflowLengths(-1);
+    TEST_ASSERT_TRUE(writeChunked(s, 7).find("\"hid_descriptor\": -1,") != std::string::npos);
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, writeChunked(s, 64)) == DeserializationError::Ok);
+    TEST_ASSERT_EQUAL_INT(-1, doc["report_descriptor_lengths"]["hid_descriptor"].as<int>());
+}
+
 // UPS Q* riconosciuto dalla tabella ma senza trasporto portato (US-132): solo il trasporto,
 // nessuno scambio
 void test_qx_without_driver(void) {
@@ -419,13 +519,54 @@ void test_qx_without_driver(void) {
     std::string got = writeChunked(s, 7);
     TEST_ASSERT_TRUE(got.find("\"failed\": 0\r\n  },\r\n  \"qx\": {\r\n    \"transport\": \"krauler\",\r\n"
                               "    \"protocol\": \"\",\r\n    \"probe\": \"\",\r\n    \"tries\": 0,\r\n"
-                              "    \"failed_cycles\": 0,\r\n    \"retry_ms\": 0,\r\n    \"forced_protocol\": \"\",\r\n"
-                              "    \"novendor\": false,\r\n    \"langid_fix\": \"\",\r\n"
+                              "    \"failed_cycles\": 0,\r\n    \"retry_ms\": 0,\r\n"
+                              "    \"probe_ms\": 0,\r\n    \"probe_attempts\": [],\r\n    \"forced_protocol\": \"\",\r\n"
+                              "    \"novendor\": false,\r\n"
+                              "    \"battery_voltage_reports_one_pack\": false,\r\n    \"battery_packs\": 1,\r\n"
+                              "    \"battery_packs_source\": \"none\",\r\n    \"battery_voltage_nominal\": null,\r\n"
+                              "    \"battery_voltage_low\": null,\r\n    \"battery_voltage_high\": null,\r\n"
+                              "    \"battery_custom\": [],\r\n    \"langid_fix\": \"\",\r\n"
                               "    \"exchanges\": []\r\n  },\r\n  \"scenarios\": [") != std::string::npos);
     JsonDocument doc;
     TEST_ASSERT_TRUE(deserializeJson(doc, got) == DeserializationError::Ok);
     TEST_ASSERT_EQUAL_STRING("krauler", doc["qx"]["transport"]);
     TEST_ASSERT_EQUAL(0, (int)doc["qx"]["exchanges"].size());
+    // US-153: unknown voltages as null, no custom key
+    TEST_ASSERT_TRUE(doc["qx"]["battery_voltage_nominal"].isNull());
+    TEST_ASSERT_EQUAL(0, (int)doc["qx"]["battery_custom"].size());
+}
+
+// US-153: the flag, the packs with their source, the voltages used and the custom keys
+void test_qx_battery_values(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.qx.present = true;
+    s.qx.transport = "cypress";
+    s.qx.novendor = true;
+    s.qx.one_pack = true;
+    s.qx.battery_packs = 36;
+    s.qx.packs_source = "detected";
+    s.qx.volt_nominal = 12;
+    s.qx.volt_low = 10.4;
+    s.qx.volt_high = 13.6;
+    s.qx.battery_custom.push_back("battery.voltage.nominal");
+    s.qx.battery_custom.push_back("battery.voltage.low");
+    std::string got = writeChunked(s, 1);
+    TEST_ASSERT_TRUE(got.find("    \"novendor\": true,\r\n    \"battery_voltage_reports_one_pack\": true,\r\n"
+                              "    \"battery_packs\": 36,\r\n    \"battery_packs_source\": \"detected\",\r\n"
+                              "    \"battery_voltage_nominal\": 12,\r\n    \"battery_voltage_low\": 10.4,\r\n"
+                              "    \"battery_voltage_high\": 13.6,\r\n"
+                              "    \"battery_custom\": [\"battery.voltage.nominal\", \"battery.voltage.low\"],\r\n"
+                              "    \"langid_fix\"") != std::string::npos);
+    for (size_t cap : BUFFER_SIZES) TEST_ASSERT_TRUE(writeChunked(s, cap) == got);
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, got) == DeserializationError::Ok);
+    JsonObject q = doc["qx"];
+    TEST_ASSERT_TRUE(q["battery_voltage_reports_one_pack"].as<bool>());
+    TEST_ASSERT_EQUAL(36, q["battery_packs"].as<int>());
+    TEST_ASSERT_EQUAL_STRING("detected", q["battery_packs_source"]);
+    TEST_ASSERT_EQUAL_FLOAT(10.4f, q["battery_voltage_low"].as<float>());
+    TEST_ASSERT_EQUAL(2, (int)q["battery_custom"].size());
+    TEST_ASSERT_EQUAL_STRING("battery.voltage.low", q["battery_custom"][1]);
 }
 
 // Uno scambio riuscito e uno in timeout: escape di \r, esadecimale maiuscolo separato da
@@ -481,6 +622,41 @@ void test_qx_two_exchanges(void) {
     TEST_ASSERT_TRUE(got.find("\"qx\"") < got.find("\"scenarios\""));
 }
 
+// Durata del rilevamento e tentativi per protocollo (ADR 0014), dopo retry_ms; lista vuota
+// come [] prima del primo tentativo
+void test_qx_probe_attempts(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.qx.present = true;
+    s.qx.transport = "serial";
+    s.qx.retry_ms = 0;
+    std::string empty = writeChunked(s, 1);
+    TEST_ASSERT_TRUE(empty.find("\"retry_ms\": 0,\r\n    \"probe_ms\": 0,\r\n    \"probe_attempts\": [],\r\n"
+                                "    \"forced_protocol\"") != std::string::npos);
+
+    s.qx.probe_ms = 21000;
+    UsbDiagQxAttempt v;
+    v.protocol = "Voltronic 0.15";
+    v.tries = 3;
+    v.pauses = 3;
+    UsbDiagQxAttempt m;
+    m.protocol = "Mustek 0.08";
+    m.tries = 1;
+    s.qx.probe_attempts.push_back(v);
+    s.qx.probe_attempts.push_back(m);
+    std::string got = writeChunked(s, 1);
+    TEST_ASSERT_TRUE(got.find("    \"probe_ms\": 21000,\r\n    \"probe_attempts\": [\r\n"
+                              "      {\r\n        \"protocol\": \"Voltronic 0.15\",\r\n        \"tries\": 3,\r\n"
+                              "        \"pauses\": 3\r\n      },\r\n"
+                              "      {\r\n        \"protocol\": \"Mustek 0.08\",\r\n        \"tries\": 1,\r\n"
+                              "        \"pauses\": 0\r\n      }\r\n    ],\r\n") != std::string::npos);
+    for (size_t cap : BUFFER_SIZES) TEST_ASSERT_TRUE(writeChunked(s, cap) == got);
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, got) == DeserializationError::Ok);
+    TEST_ASSERT_EQUAL(21000, doc["qx"]["probe_ms"].as<int>());
+    TEST_ASSERT_EQUAL(2, (int)doc["qx"]["probe_attempts"].size());
+    TEST_ASSERT_EQUAL_STRING("Mustek 0.08", doc["qx"]["probe_attempts"][1]["protocol"]);
+}
+
 // Ogni byte di controllo o non ASCII della risposta dà JSON valido; truncated si vede
 void test_qx_control_bytes_and_truncated(void) {
     UsbDiagSnapshot s = baseSnapshot();
@@ -522,7 +698,11 @@ void test_qx_langid_fix_and_string_failure(void) {
     s.qx.sf_answer_length = -9;
 
     std::string got = writeChunked(s, 7);
-    TEST_ASSERT_TRUE(got.find("    \"novendor\": false,\r\n    \"langid_fix\": \"0x0409\",\r\n"
+    TEST_ASSERT_TRUE(got.find("    \"novendor\": false,\r\n"
+                              "    \"battery_voltage_reports_one_pack\": false,\r\n    \"battery_packs\": 1,\r\n"
+                              "    \"battery_packs_source\": \"none\",\r\n    \"battery_voltage_nominal\": null,\r\n"
+                              "    \"battery_voltage_low\": null,\r\n    \"battery_voltage_high\": null,\r\n"
+                              "    \"battery_custom\": [],\r\n    \"langid_fix\": \"0x0409\",\r\n"
                               "    \"string_failure\": {\r\n      \"index\": 3,\r\n      \"result\": -1,\r\n"
                               "      \"langids_length\": 4,\r\n      \"langids_hex\": \"04 03 00 00\",\r\n"
                               "      \"answer_length\": -9,\r\n      \"answer_hex\": \"\"\r\n    },\r\n"
@@ -546,25 +726,200 @@ void test_qx_langid_fix_and_string_failure(void) {
 void setUp(void) {}
 void tearDown(void) {}
 
+// ADR 0014: the "serial" object, only with a serial device claimed
+static UsbDiagSerial serialSection() {
+    UsbDiagSerial d;
+    d.present = true;
+    d.vid = "04E2";
+    d.pid = "1410";
+    d.manufacturer = "Exar Corp.";
+    d.product = "XR21V1410 USB-UART IC";
+    d.serial_number = "";
+    d.address = 1;
+    d.chip = "XR21V141x";
+    d.adapter = "xr21v141x";
+    d.interface_number = 0;
+    d.state = "open";
+    d.open_result = "ESP_OK";
+    d.rx_bytes = 12;
+    d.rx_chunks = 2;
+    d.attached_ms = 4321;
+    UsbDiagSerialInterface comm;
+    comm.number = 0; comm.cls = 0x02; comm.subclass = 0x02; comm.protocol = 0x00;
+    UsbDiagSerialEndpoint intr; intr.address = 0x85; intr.type = "interrupt"; intr.direction = "in"; intr.max_packet = 10;
+    comm.endpoints.push_back(intr);
+    UsbDiagSerialInterface data;
+    data.number = 1; data.cls = 0x0A;
+    UsbDiagSerialEndpoint out; out.address = 0x02; out.type = "bulk"; out.direction = "out"; out.max_packet = 64;
+    UsbDiagSerialEndpoint in; in.address = 0x83; in.type = "bulk"; in.direction = "in"; in.max_packet = 64;
+    data.endpoints.push_back(out);
+    data.endpoints.push_back(in);
+    d.interfaces.push_back(comm);
+    d.interfaces.push_back(data);
+    return d;
+}
+
+void test_serial_absent_keeps_hid_export(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.serial = serialSection();
+    s.serial.present = false;
+    assertSameAsReference(s);
+    TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"serial\"") == std::string::npos);
+}
+
+void test_serial_section_bytes(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.driver = "None";
+    s.serial = serialSection();
+    for (size_t cap : BUFFER_SIZES) {
+        std::string got = writeChunked(s, cap);
+        TEST_ASSERT_TRUE_MESSAGE(got.find(
+            "\"failed\": 0\r\n  },\r\n  \"serial\": {\r\n"
+            "    \"vid\": \"04E2\",\r\n    \"pid\": \"1410\",\r\n"
+            "    \"manufacturer\": \"Exar Corp.\",\r\n    \"product\": \"XR21V1410 USB-UART IC\",\r\n"
+            "    \"serial_number\": \"\",\r\n    \"address\": 1,\r\n"
+            "    \"chip\": \"XR21V141x\",\r\n    \"adapter\": \"xr21v141x\",\r\n    \"interface\": 0,\r\n"
+            "    \"state\": \"open\",\r\n    \"open_result\": \"ESP_OK\",\r\n"
+            "    \"rx_bytes\": 12,\r\n    \"rx_chunks\": 2,\r\n    \"tx_bytes\": 0,\r\n"
+            "    \"last_event\": \"\",\r\n    \"last_error\": \"\",\r\n    \"attached_ms\": 4321,\r\n"
+            "    \"descriptor_truncated\": false,\r\n"
+            "    \"interfaces\": [\r\n      {\r\n        \"number\": 0,\r\n        \"alternate\": 0,\r\n"
+            "        \"class\": \"0x02\",\r\n        \"subclass\": \"0x02\",\r\n        \"protocol\": \"0x00\",\r\n"
+            "        \"endpoints\": [\r\n          {\r\n            \"address\": \"0x85\",\r\n"
+            "            \"type\": \"interrupt\",\r\n            \"direction\": \"in\",\r\n"
+            "            \"max_packet\": 10\r\n          }\r\n        ]\r\n      },\r\n") != std::string::npos,
+            "serial object layout");
+        JsonDocument doc;
+        TEST_ASSERT_TRUE(deserializeJson(doc, got) == DeserializationError::Ok);
+        TEST_ASSERT_EQUAL_STRING("XR21V141x", doc["serial"]["chip"]);
+        TEST_ASSERT_EQUAL(2, (int)doc["serial"]["interfaces"].size());
+        TEST_ASSERT_EQUAL_STRING("0x0A", doc["serial"]["interfaces"][1]["class"]);
+        TEST_ASSERT_EQUAL(2, (int)doc["serial"]["interfaces"][1]["endpoints"].size());
+        TEST_ASSERT_EQUAL_STRING("0x83", doc["serial"]["interfaces"][1]["endpoints"][1]["address"]);
+        TEST_ASSERT_EQUAL(64, (int)doc["serial"]["interfaces"][1]["endpoints"][1]["max_packet"]);
+        TEST_ASSERT_TRUE(doc["scenarios"].is<JsonArray>());
+    }
+}
+
+// Both sections: "qx" first, then "serial", then "scenarios"
+void test_serial_after_qx(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.qx.present = true;
+    s.qx.transport = "krauler";
+    s.serial = serialSection();
+    s.serial.interfaces.clear();
+    std::string got = writeChunked(s, 7);
+    const size_t qx = got.find("\"qx\": {");
+    const size_t serial = got.find("\"serial\": {");
+    const size_t scenarios = got.find("\"scenarios\": [");
+    TEST_ASSERT_TRUE(qx != std::string::npos && serial != std::string::npos && scenarios != std::string::npos);
+    TEST_ASSERT_TRUE(qx < serial && serial < scenarios);
+    TEST_ASSERT_TRUE(got.find("\"interfaces\": []\r\n  },\r\n  \"scenarios\"") != std::string::npos);
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, got) == DeserializationError::Ok);
+}
+
+// US-156: the "memory" object, only when the caller passes the heap figures
+static MemDiagData memData() {
+    MemDiagData m;
+    m.heap_free = 129900;
+    m.heap_min_free = 118200;
+    m.heap_largest_block = 65524;
+    m.heap_total = 302000;
+    alloc_fail_note(&m.current, 8388608, 0x1800, "loopTask", 70);
+    alloc_fail_note(&m.current, 8388608, 0x1800, "loopTask", 80);
+    m.has_previous = true;
+    alloc_fail_note(&m.previous, 4096, 0x0804, "ups_poll", 110);
+    return m;
+}
+
+static std::string writeChunkedWithMemory(const UsbDiagSnapshot& s, size_t cap, const MemDiagData& m) {
+    std::string out;
+    std::vector<char> buf(cap);
+    ChunkWriter w(buf.data(), cap, [&out](const char* data, size_t n) { out.append(data, n); });
+    UsbDiagJson::write(s, w, &m);
+    w.flush();
+    return out;
+}
+
+void test_memory_absent_keeps_the_export(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    TEST_ASSERT_TRUE(writeChunked(s, 64).find("\"memory\"") == std::string::npos);
+    assertSameAsReference(s);
+}
+
+void test_memory_section_same_keys_as_system_status(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    s.serial = serialSection();
+    s.serial.interfaces.clear();
+    const MemDiagData m = memData();
+    JsonDocument ref;
+    WebApiJson::memDiagJson(ref.to<JsonObject>(), m);
+    std::string expected;
+    serializeJson(ref, expected);
+    for (size_t cap : BUFFER_SIZES) {
+        std::string got = writeChunkedWithMemory(s, cap, m);
+        JsonDocument doc;
+        TEST_ASSERT_TRUE(deserializeJson(doc, got) == DeserializationError::Ok);
+        std::string memory;
+        serializeJson(doc["memory"], memory);
+        TEST_ASSERT_EQUAL_STRING(expected.c_str(), memory.c_str());
+        TEST_ASSERT_EQUAL_STRING("0x00001800", doc["memory"]["alloc_failed"]["last"]["caps"]);
+        // Between the optional sections and the scenarios
+        const size_t serial = got.find("\"serial\": {");
+        const size_t memory_at = got.find("\"memory\": {");
+        const size_t scenarios = got.find("\"scenarios\": [");
+        TEST_ASSERT_TRUE(serial < memory_at && memory_at < scenarios);
+    }
+}
+
+void test_memory_section_layout(void) {
+    UsbDiagSnapshot s = baseSnapshot();
+    MemDiagData m = memData();
+    m.current = AllocFailRecord{};
+    m.has_previous = false;
+    std::string got = writeChunkedWithMemory(s, 7, m);
+    TEST_ASSERT_TRUE_MESSAGE(got.find(
+        "  \"memory\": {\r\n    \"heap_free\": 129900,\r\n    \"heap_min_free\": 118200,\r\n"
+        "    \"heap_largest_block\": 65524,\r\n    \"heap_total\": 302000,\r\n"
+        "    \"alloc_failed\": {\r\n      \"count\": 0\r\n    }\r\n  },\r\n  \"scenarios\"") != std::string::npos,
+        "memory object layout without failures");
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
+    RUN_TEST(test_memory_absent_keeps_the_export);
+    RUN_TEST(test_memory_section_same_keys_as_system_status);
+    RUN_TEST(test_memory_section_layout);
     RUN_TEST(test_eaton_fixture_same_bytes);
     RUN_TEST(test_empty_snapshot_same_bytes);
     RUN_TEST(test_escaped_strings_same_bytes);
     RUN_TEST(test_driver_none_and_flags);
     RUN_TEST(test_input_watchdog_flag);
+    RUN_TEST(test_port_off_refused_after_port_cycles);
     RUN_TEST(test_odd_descriptor_and_line_breaks);
     RUN_TEST(test_reports_edge_cases);
     RUN_TEST(test_numeric_limits);
+    RUN_TEST(test_ep0_cancels_follow_port_off_refused);
     RUN_TEST(test_without_read_only_export_read_is_added);
     RUN_TEST(test_on_demand_report);
     RUN_TEST(test_empty_on_demand_report);
     RUN_TEST(test_on_demand_reports_merged_by_key);
     RUN_TEST(test_interrupted_and_reading_states);
     RUN_TEST(test_qx_absent_keeps_hid_export);
+    RUN_TEST(test_low_battery_absent_when_off);
+    RUN_TEST(test_low_battery_when_on);
+    RUN_TEST(test_report_descriptor_lengths_absent_by_default);
+    RUN_TEST(test_report_descriptor_lengths_when_read);
+    RUN_TEST(test_report_descriptor_lengths_hid_failed);
     RUN_TEST(test_qx_without_driver);
+    RUN_TEST(test_qx_battery_values);
     RUN_TEST(test_qx_two_exchanges);
+    RUN_TEST(test_qx_probe_attempts);
     RUN_TEST(test_qx_control_bytes_and_truncated);
     RUN_TEST(test_qx_langid_fix_and_string_failure);
+    RUN_TEST(test_serial_absent_keeps_hid_export);
+    RUN_TEST(test_serial_section_bytes);
+    RUN_TEST(test_serial_after_qx);
     return UNITY_END();
 }

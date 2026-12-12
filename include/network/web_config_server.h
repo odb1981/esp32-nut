@@ -17,16 +17,20 @@
 #include "core/board_settings_store.h"
 #include "core/auto_shutdown.h"
 #include "core/hostname_store.h"
+#include "core/static_ip_store.h"
 #include "core/eth_spi_store.h"
 #include "core/nut_override_store.h"
 #include "NUTServer.h"
 #include "network/auth_platform.h"
 #include "network/network_manager.h"
 #include "network/syslog_output.h"
-#include "core/update_service.h"
+#include "core/update_settings.h"
 #include "core/log_settings_store.h"
 #include "core/time_settings_store.h"
 #include "network/ntp_clock.h"
+
+class LogDispatcher;
+struct ChipTemperatureReading;
 
 class WebConfigServer {
 public:
@@ -46,20 +50,28 @@ public:
     void setAutoShutdown(AutoShutdown* auto_shutdown);
     // Hostname of the Network page (US-113): store and name loaded at boot ("" = default)
     void setHostnameStore(HostnameStore* store, const String& saved);
+    // Static IP of the Network page (US-162): store and configuration loaded at boot.
+    // in_use: this session applies it (false after the double reset, US-163)
+    void setStaticIpStore(StaticIpStore* store, const StaticIpConfig& saved, bool in_use);
     // W5500 of the Network page (US-126): store, settings and link mode (US-127) loaded at boot
     void setEthSpi(EthSpiStore* store, const EthSpiSettings& settings, NetworkMode mode);
     // Custom variables of the NUT Server page (US-115): the list the NUT server reads,
     // replaced after it is saved, in the same task as the NUT server
-    void setNutOverrides(NvsNutOverrideStore* store, std::vector<NutOverride>* list);
+    // and ignorelb (US-158), the flag the NUT server and the USB host read
+    void setNutOverrides(NvsNutOverrideStore* store, std::vector<NutOverride>* list, bool* ignorelb);
     // NUT server that takes UPS name and credentials at once when they are saved (US-124):
     // same task as the web server, no lock
     void setNutServer(NUTServer* server);
     // Remote logging of the System Logs page (US-116): settings in NVS, applied live to
-    // the syslog output
-    void setRemoteLog(LogSettingsStore* store, SyslogOutput* syslog);
-    void setUpdateService(UpdateService* updates);
+    // the syslog output. Turning it on starts the log queue and task (US-151)
+    void setRemoteLog(LogSettingsStore* store, SyslogOutput* syslog, LogDispatcher* dispatcher);
+    // "Check for updates when the Web UI opens" of Board Settings (US-155): the board only
+    // stores it, the browser does the check
+    void setUpdateSettings(UpdateSettings* settings);
     // Network time of Board Settings (US-117): settings in NVS, applied live to the clock
     void setTime(TimeSettingsStore* store, NtpClock* clock);
+    // Last chip temperature read by loop() (ChipTemperature); the requests only copy it
+    void setChipTemperature(const ChipTemperatureReading* reading);
 
 private:
     WebServer server;
@@ -84,25 +96,32 @@ private:
     AutoShutdown* auto_shutdown = nullptr;
     HostnameStore* hostname_store = nullptr;
     String saved_hostname;
+    StaticIpStore* static_ip_store = nullptr;
+    StaticIpConfig saved_static_ip;
+    bool static_ip_in_use = false;
     EthSpiStore* eth_spi_store = nullptr;
     EthSpiSettings eth_spi = { false, -1, -1, -1, -1, -1, -1 };
     NetworkMode eth_mode = NetworkMode::AUTO;
+    // Profile of the Board page: without the status LED when the W5500 of the boot uses
+    // one of its pins (US-171). Set by setEthSpi(), not by a save, which restarts the board
+    BoardConfig board_in_use = board();
     void handleGetEthSpi();
     void handleSetEthSpi();
     NvsNutOverrideStore* nut_override_store = nullptr;
     std::vector<NutOverride>* nut_overrides = nullptr;
+    bool* nut_ignorelb = nullptr; // US-158
     NUTServer* nut_server = nullptr;
     LogSettingsStore* log_store = nullptr;
     SyslogOutput* syslog_output = nullptr;
-    UpdateService* update_service = nullptr;
+    LogDispatcher* log_dispatcher = nullptr;
+    UpdateSettings* update_settings = nullptr;
     void handleGetUpdate();
-    void handleUpdateCheck();
-    void handleUpdateInstall();
     void handleUpdateSettings();
     void handleGetLogging();
     void handleSetLogging();
     TimeSettingsStore* time_store = nullptr;
     NtpClock* ntp_clock = nullptr;
+    const ChipTemperatureReading* chip_temperature = nullptr;
     void handleGetTime();
     void handleSetTime();
 
@@ -111,11 +130,15 @@ private:
     void handleNutConfig();
     void handleGetNutOverrides();
     void handleSetNutOverrides();
+    void handleSetIgnoreLb();
+    // Hands ignorelb and the custom values it compares to the USB host (US-158)
+    void applyLowBatteryRule();
     void handleGetBoard();
     void handleSetBoard();
     // US-114: UPS connected and offering shutdown.default
     AutoShutdownAvailability autoShutdownAvailability() const;
     void handleSetHostname();
+    void handleSetStaticIp();
     void handleGetConfig();
     void handleUpsVars();
     void handleSystemStatus();
@@ -144,6 +167,8 @@ private:
     WebServer::THandlerFunction guarded(WebServer::THandlerFunction handler);
     // Valore del cookie di sessione della richiesta corrente
     String sessionToken();
+    // Set-Cookie che rinnova il Max-Age di "Remember me" ai caricamenti delle pagine (US-148)
+    void sendSessionRenewal();
     // Decisione per la richiesta corrente (uri e metodo), senza inviare risposte
     AuthDecision evaluateRequest();
     // false se ha già risposto (302 verso /login o 401 JSON)

@@ -133,6 +133,7 @@ void test_megatec_command_strings(void) {
 }
 
 void test_command_without_preprocess_ignores_the_value(void) {
+    // megatec_testing answers "" to Q, C, TL, T, CT (the commands with no reply)
     Run r(QX_MEGATEC, MEGATEC_TESTING);
     TEST_ASSERT_TRUE(r.start());
     r.t.override("S00R0000\r", "");
@@ -179,6 +180,17 @@ void test_transport_error_fails(void) {
     r.t.failNext(1);
     TEST_ASSERT_EQUAL((int)FAILED, (int)r.cmd("beeper.toggle"));
     TEST_ASSERT_EQUAL((int)HANDLED, (int)r.cmd("beeper.toggle"));
+}
+
+// #169: a Voltronic-QS-Hex unit runs Q\r without a reply, so the cypress read times out. NUT
+// reports the command as failed (instcmd(), nutdrv_qx.c:3157-3187: qx_process() fails on the
+// timeout of usb_interrupt_read(), usb-common.h:238-262), and so does the board
+void test_unanswered_command_fails_as_nut(void) {
+    Run r(QX_VOLTRONIC_QS_HEX, VOLTRONIC_QS_HEX_TESTING);
+    TEST_ASSERT_TRUE(r.start());
+    r.t.failNext(1);
+    TEST_ASSERT_EQUAL((int)FAILED, (int)r.cmd("beeper.toggle"));
+    TEST_ASSERT_EQUAL_STRING("Q\r", r.last().c_str());
 }
 
 void test_failed_preprocess_sends_nothing(void) {
@@ -507,6 +519,8 @@ static std::string joined(const std::vector<std::string>& v) {
 }
 
 static const QxTesting* testingOf(const QxSubdriver* sub) {
+    if (sub == &QX_VOLTRONIC) return VOLTRONIC_TESTING;
+    if (sub == &QX_VOLTRONIC_QS_HEX) return VOLTRONIC_QS_HEX_TESTING;
     if (sub == &QX_MUSTEK) return MUSTEK_TESTING;
     if (sub == &QX_MEGATEC_OLD) return MEGATEC_OLD_TESTING;
     if (sub == &QX_MEGATEC) return MEGATEC_TESTING;
@@ -523,16 +537,25 @@ void test_commands_of_every_ported_protocol(void) {
     const char* expected = "beeper.toggle,test.battery.start,test.battery.start.quick,test.battery.start.deep,"
                            "test.battery.stop,load.off,load.on,shutdown.return,shutdown.stayoff,shutdown.stop,"
                            "shutdown.default";
+    // Voltronic (ADR 0014): its own rows with the same names, plus beeper.{enable,disable}
+    // unskipped by the alarm control capability of its testing table (QFLAG 'a'). Its outlet
+    // and bypass commands are not in the catalog
+    const std::string voltronic = std::string("beeper.enable,beeper.disable,") + expected;
+    // Voltronic-QS-Hex: its only battery test row (T) is for 'T' protocol units, the testing
+    // table answers 'P'
+    const char* hex = "beeper.toggle,load.off,load.on,shutdown.return,shutdown.stayoff,shutdown.stop,"
+                      "shutdown.default";
     int n = 0;
     for (const QxSubdriver* const* s = QX_SUBDRIVER_LIST; *s; s++, n++) {
         const QxTesting* table = testingOf(*s);
         TEST_ASSERT_NOT_NULL_MESSAGE(table, (*s)->name);
         Ctl c(**s, table);
         TEST_ASSERT_TRUE_MESSAGE(c.start(), (*s)->name);
-        TEST_ASSERT_EQUAL_STRING_MESSAGE(expected, joined(c.names()).c_str(), (*s)->name);
+        const char* want = *s == &QX_VOLTRONIC ? voltronic.c_str() : *s == &QX_VOLTRONIC_QS_HEX ? hex : expected;
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(want, joined(c.names()).c_str(), (*s)->name);
         c.checkNoHid();
     }
-    TEST_ASSERT_EQUAL(7, n);
+    TEST_ASSERT_EQUAL(9, n);
 }
 
 void test_commands_of_the_fallbacks(void) {
@@ -679,6 +702,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_echoed_command_is_rejected);
     RUN_TEST(test_rejected_reply_of_the_protocol_fails);
     RUN_TEST(test_transport_error_fails);
+    RUN_TEST(test_unanswered_command_fails_as_nut);
     RUN_TEST(test_failed_preprocess_sends_nothing);
     RUN_TEST(test_command_not_in_the_protocol_is_invalid);
     RUN_TEST(test_skipped_command_row_is_invalid);

@@ -10,13 +10,15 @@
  * subdriver_list[] (nutdrv_qx.c:95-117).
  */
 
-extern const QxSubdriver QX_MUSTEK;      // nutdrv_qx_mustek.c, "Mustek 0.08"
-extern const QxSubdriver QX_MEGATEC_OLD; // nutdrv_qx_megatec-old.c, "Megatec/old 0.08"
-extern const QxSubdriver QX_MEGATEC;     // nutdrv_qx_megatec.c, "Megatec 0.10"
-extern const QxSubdriver QX_ZINTO;       // nutdrv_qx_zinto.c, "Zinto 0.07"
-extern const QxSubdriver QX_HUNNOX;      // nutdrv_qx_hunnox.c, "Hunnox 0.03" (US-138)
-extern const QxSubdriver QX_INNOVATAE;   // nutdrv_qx_innovatae.c, "INNOVATAE 0.01"
-extern const QxSubdriver QX_Q1;          // nutdrv_qx_q1.c, "Q1 0.08" (fallback)
+extern const QxSubdriver QX_VOLTRONIC;        // nutdrv_qx_voltronic.c, "Voltronic 0.15" (ADR 0014)
+extern const QxSubdriver QX_VOLTRONIC_QS_HEX; // nutdrv_qx_voltronic-qs-hex.c, "Voltronic-QS-Hex 0.12" (#169)
+extern const QxSubdriver QX_MUSTEK;           // nutdrv_qx_mustek.c, "Mustek 0.08"
+extern const QxSubdriver QX_MEGATEC_OLD;      // nutdrv_qx_megatec-old.c, "Megatec/old 0.08"
+extern const QxSubdriver QX_MEGATEC;          // nutdrv_qx_megatec.c, "Megatec 0.10"
+extern const QxSubdriver QX_ZINTO;            // nutdrv_qx_zinto.c, "Zinto 0.07"
+extern const QxSubdriver QX_HUNNOX;           // nutdrv_qx_hunnox.c, "Hunnox 0.03" (US-138)
+extern const QxSubdriver QX_INNOVATAE;        // nutdrv_qx_innovatae.c, "INNOVATAE 0.01"
+extern const QxSubdriver QX_Q1;               // nutdrv_qx_q1.c, "Q1 0.08" (fallback)
 
 /**
  * The ported protocols in the order of subdriver_list[] (nutdrv_qx.c:95-117), ended by
@@ -29,13 +31,14 @@ extern const QxSubdriver* const QX_SUBDRIVER_LIST[];
  * @brief The protocol filter of subdriver_matcher() (nutdrv_qx.c:4329-4345): the protocol
  * name up to the first space, compared case-insensitively with protocol.
  *
- * The names are the ones of protocol in ups.conf: "mustek", "megatec/old" (with the slash,
- * not "megatec-old"), "megatec", "zinto", "innovatae", "q1". A null protocol never matches.
+ * The names are the ones of protocol in ups.conf: "voltronic", "voltronic-qs-hex", "mustek",
+ * "megatec/old" (with the slash, not "megatec-old"), "megatec", "zinto", "hunnox",
+ * "innovatae", "q1". A null protocol never matches.
  */
 bool qxProtocolMatches(const QxSubdriver& sub, const char* protocol);
 
-// Room for a protocol name of the list and its NUL ("megatec/old" is the longest, 11 chars)
-static const size_t QX_PROTOCOL_NAME_MAX = 16;
+// Room for a protocol name of the list and its NUL ("voltronic-qs-hex" is the longest, 16 chars)
+static const size_t QX_PROTOCOL_NAME_MAX = 17;
 
 /**
  * @brief The ups.conf name of a protocol (US-138): sub.name up to the first space, lower

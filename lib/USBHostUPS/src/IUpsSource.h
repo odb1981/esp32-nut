@@ -42,6 +42,12 @@ public:
 
     virtual UPSDataLock getUPSData() const = 0;
     virtual String getUPSStatusString() const = 0;
+    // The pairs ignorelb can compare on the current data and the missing keys (US-158);
+    // NONE by default, for the sources without the rule
+    virtual LowBatteryMethod lowBatteryMethod(String& missing) const {
+        missing = String();
+        return LowBatteryMethod::NONE;
+    }
     virtual bool isConnected() const = 0;
     // True when the values can no longer be refreshed: control pipe not answering, or
     // no device attached (after the boot grace). Consumers must not serve them as current.
@@ -60,6 +66,9 @@ public:
     virtual CommandResult executeCommand(const char* name, const char* param = nullptr) = 0;
     // Variables a NUT client may write (LIST RW), sorted as upsd; empty without a UPS (US-066)
     virtual std::vector<NutTable::RWVariable> getWritableVariables() const { return {}; }
+    // Maximum length of a STRING variable, as aux of GET TYPE (US-071); false for the
+    // variables upsd types as NUMBER, and without a UPS
+    virtual bool stringLength(const char* name, uint8_t& len) const { return false; }
     /**
      * Runs a NUT SET VAR (US-067) with the plan of the driver (IUPSDriver::planSet): a HID
      * write followed by a read back of the report, or a driver-side value saved first. Name

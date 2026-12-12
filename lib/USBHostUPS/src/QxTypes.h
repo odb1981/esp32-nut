@@ -76,10 +76,13 @@ inline unsigned int QX_STATUS(unsigned int bit) { return 1U << bit; }
 class QxEngine;
 struct QxItem;
 
-// info_rw_t: value for enum/range (or length for ST_FLAG_STRING), optional preprocess
+// info_rw_t: value for enum/range (or length for ST_FLAG_STRING), optional preprocess. The
+// preprocess also receives the engine: the range functions of voltronic read the device state
+// with dstate_getinfo() upstream (voltronic_batt_low(), nutdrv_qx_voltronic.c:133-159).
+// It returns 0 if value is supported, -1 if not
 struct QxInfoRw {
     const char* value;
-    int (*preprocess)(char* value, size_t len);
+    int (*preprocess)(QxEngine& qx, char* value, size_t len);
 };
 
 // item_t without the runtime columns answer and value
@@ -111,6 +114,11 @@ struct QxSubdriver {
     void (*initinfo)(QxEngine& qx); // Subdriver specific upsdrv_initinfo
     const char* accepted;          // Reply of an accepted instcmd/setvar
     const char* rejected;          // Reply of a rejected query
+    // Not in subdriver_t: the info_rw a row has at runtime, for a subdriver whose info_rw
+    // values are written while the driver runs (upstream writes into its item_t tables:
+    // voltronic_r_eco_volt_max/min, nutdrv_qx_voltronic.c:702-714). nullptr, as for every
+    // other protocol: item.info_rw. See QxEngine::infoRw()
+    const QxInfoRw* (*info_rw)(QxEngine& qx, const QxItem& item);
 };
 
 // The ups.conf flags of the blazer protocols (testvar() upstream); novendor becomes a
@@ -119,6 +127,29 @@ struct QxOptions {
     bool novendor = false;
     bool norating = false;
     bool ignoresab = false;
+    // battery_voltage_reports_one_pack of ups.conf: a board setting with US-153
+    bool battVoltageReportsOnePack = false;
 };
+
+// override.battery.packs and override.battery.voltage.{nominal,low,high} of ups.conf,
+// from the custom variables of NUT Server (US-153, #165 #184). 0 = not set.
+struct QxBatteryOverrides {
+    double packs = 0;
+    double voltNom = 0;
+    double voltLow = 0;
+    double voltHigh = 0;
+};
+
+/**
+ * Log sink of the probing and of the engine: level as USBHostUPS::log() ("INFO", "ERROR"),
+ * text without trailing newline.
+ */
+using QxLogFn = void (*)(void* ctx, const char* level, const char* text);
+
+/**
+ * Millisecond clock of the probing (millis() on the board): only differences are used, so its
+ * origin does not matter.
+ */
+using QxClockFn = uint32_t (*)(void* ctx);
 
 #endif // QX_TYPES_H

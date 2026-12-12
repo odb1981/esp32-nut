@@ -315,6 +315,53 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // US-167: below 768 px the tabs, status and session rows are in a panel opened by the
+    // bar button. It closes on a tab (also the Time row and the data-goto links, which
+    // click a tab), on Esc and on a tap outside. Above 768 px the button is hidden and
+    // the panel has no box (bundle.css), so the class has no effect there.
+    const sidebar = document.querySelector('.sidebar');
+    const menuToggle = document.getElementById('menu-toggle');
+    const sidebarMenu = document.getElementById('sidebar-menu');
+    if (sidebar && menuToggle && sidebarMenu) {
+        const isMenuOpen = () => sidebar.classList.contains('menu-open');
+        const setMenuOpen = (open, restoreFocus) => {
+            sidebar.classList.toggle('menu-open', open);
+            menuToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+            if (!open && restoreFocus) menuToggle.focus();
+        };
+        menuToggle.addEventListener('click', () => {
+            const open = !isMenuOpen();
+            setMenuOpen(open, !open);
+        });
+        // The focus was in the panel (a tab, the Time row): the panel hides it, so it moves
+        // to the title of the page just opened instead of falling back to the body
+        tabs.forEach(tab => tab.addEventListener('click', () => {
+            if (!isMenuOpen()) return;
+            const focusWasInMenu = sidebarMenu.contains(document.activeElement);
+            setMenuOpen(false, false);
+            if (focusWasInMenu && pageTitle) pageTitle.focus({ preventScroll: true });
+        }));
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && isMenuOpen()) setMenuOpen(false, true);
+        });
+        document.addEventListener('pointerdown', (e) => {
+            if (!isMenuOpen() || sidebarMenu.contains(e.target) || menuToggle.contains(e.target)) return;
+            setMenuOpen(false, false);
+        });
+    }
+
+    // US-167: the bar dots copy the class of the Wi-Fi and UPS indicators, whoever sets it
+    function mirrorIndicator(sourceId, targetId) {
+        const source = document.getElementById(sourceId);
+        const target = document.getElementById(targetId);
+        if (!source || !target) return;
+        const copy = () => { target.className = source.className; };
+        copy();
+        new MutationObserver(copy).observe(source, { attributes: true, attributeFilter: ['class'] });
+    }
+    mirrorIndicator('ind-wifi', 'bar-ind-wifi');
+    mirrorIndicator('ind-ups', 'bar-ind-ups');
+
     const ssidInput = document.getElementById('ssid');
     const pwdInput = document.getElementById('password');
     const btnConnect = document.getElementById('btn-connect');
@@ -547,7 +594,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const CV_ICON_PEN = '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/>';
     const CV_KEY_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/;
     const CV_ASCII_RE = /^[\x20-\x7E]*$/;
-    const cvState = { list: [], max: 16, maxValue: 64, maxDesc: 64, editing: -1, busy: false, highlight: null };
+    const cvState = { list: [], max: 16, maxValue: 64, maxDesc: 64, editing: -1, busy: false, highlight: null,
+        // US-158: ignorelb and the pairs it can compare (method: charge, runtime, charge+runtime, none, unknown)
+        ignorelb: { on: false, method: 'unknown', missing: [] }, lbBusy: false };
 
     function cvProtected(key) {
         const k = key.toLowerCase();
@@ -724,11 +773,83 @@ document.addEventListener('DOMContentLoaded', () => {
                 row.classList.add(entry && entry.ups_value === null ? 'pulse-add' : 'pulse');
             }
         }
+        cvRenderIgnoreLb();
         cvRefreshForm();
+    }
+
+    // US-158: the ignorelb switch and the warning when the UPS LB is kept
+    function cvRenderIgnoreLb() {
+        const box = document.getElementById('cv-ignorelb');
+        if (!box) return;
+        const lb = cvState.ignorelb;
+        box.checked = lb.on;
+        box.disabled = cvState.lbBusy;
+        const state = document.getElementById('cv-ignorelb-state');
+        state.textContent = lb.on ? 'On' : 'Off';
+        state.classList.toggle('on', lb.on);
+        const warn = document.getElementById('cv-ignorelb-warn');
+        let text = '';
+        if (lb.on && lb.method === 'none') {
+            // A threshold helps only where the UPS reports the value it is compared with
+            const has = k => !lb.missing.includes(k);
+            const fixable = (has('battery.charge') && !has('battery.charge.low')) ||
+                            (has('battery.runtime') && !has('battery.runtime.low'));
+            text = `The UPS does not report ${lb.missing.join(', ')}: the UPS low battery is kept.` +
+                (fixable ? ' Add the threshold as a custom variable below.' : '');
+        } else if (lb.on && lb.method === 'unknown') {
+            text = 'Connect the UPS to check which values are available.';
+        }
+        document.getElementById('cv-ignorelb-warn-text').textContent = text;
+        warn.hidden = text === '';
+    }
+
+    function cvApplyIgnoreLb(json) {
+        const lb = json && json.ignorelb;
+        if (!lb || typeof lb !== 'object') return;
+        cvState.ignorelb = {
+            on: lb.on === true,
+            method: typeof lb.method === 'string' ? lb.method : 'unknown',
+            missing: Array.isArray(lb.missing) ? lb.missing.filter(k => typeof k === 'string') : []
+        };
+    }
+
+    async function cvSaveIgnoreLb(on) {
+        const before = cvState.ignorelb.on;
+        cvState.lbBusy = true;
+        cvRenderIgnoreLb();
+        let error = null;
+        try {
+            const res = await apiFetch('/api/nut/ignorelb', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ on })
+            });
+            let json = null;
+            try { json = await res.json(); } catch (e) { json = null; }
+            if (!res.ok) {
+                error = (json && typeof json.error === 'string') ? json.error : 'Failed to save ignorelb';
+            } else if (!cvApply(json)) {
+                error = 'Failed to save ignorelb';
+            }
+        } catch (err) {
+            error = 'Failed to save ignorelb';
+        }
+        cvState.lbBusy = false;
+        if (error) {
+            cvState.ignorelb.on = before;
+            cvRender();
+            cvShowError(error, null);
+            return;
+        }
+        cvHideError();
+        cvRender();
+        cvShowOk(on ? 'ignorelb on: low battery now comes from the thresholds.'
+                    : 'ignorelb off: the UPS low battery is used again.');
     }
 
     function cvApply(json) {
         if (!json || !Array.isArray(json.overrides)) return false;
+        cvApplyIgnoreLb(json);
         if (Number.isFinite(json.max)) cvState.max = json.max;
         if (Number.isFinite(json.max_value_length)) cvState.maxValue = json.max_value_length;
         if (Number.isFinite(json.max_description_length)) cvState.maxDesc = json.max_description_length;
@@ -864,6 +985,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (e.key === 'Escape' && cvState.editing >= 0) cvCancelEdit();
         });
         document.getElementById('cv-cancel').addEventListener('click', cvCancelEdit);
+        // US-158: saved at once, as the switches of Board Settings
+        document.getElementById('cv-ignorelb').addEventListener('change', (e) => cvSaveIgnoreLb(e.target.checked));
         ['cv-key', 'cv-value', 'cv-desc'].forEach(id => document.getElementById(id).addEventListener('input', () => {
             if (!document.getElementById('cv-error').hidden) cvHideError();
             cvRefreshForm();
@@ -881,8 +1004,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnRefresh = document.getElementById('btn-refresh');
     const btnDownload = document.getElementById('btn-download');
 
+    // US-128: the page keeps the lines it received while it stays open, up to this many.
+    // Measured in Chromium: at 10,000 lines a poll of 50 new lines cost 50-90 ms of layout
+    // and style, at 5,000 about half (docs/test-results/US-128/memory.md, not versioned)
+    const LOG_MAX_LINES = 5000;
+    const logEntries = [];      // {level, msg, date, time, ms}, oldest first
+
     if(btnClearLogs) {
         btnClearLogs.addEventListener('click', () => {
+            // lastLogId stays: the lines already seen do not come back
+            logEntries.length = 0;
             terminalOutput.innerHTML = '';
             addLogEntry('INFO', 'System logs cleared manually.');
         });
@@ -901,99 +1032,178 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // US-128: Download saves the lines of the page as a text file, one log line per line
+    // ("2026-11-06 14:32:05.123 WARN  message"). The JSON stays on /api/logs for scripts
+    function logFileLine(e) {
+        return `${e.date} ${e.time}.${e.ms} ${e.level.padEnd(5)} ${e.msg.replace(/\r\n|\n|\r/g, ' ')}`;
+    }
+
+    // <hostname>-YYYY-MM-DD-hhmm.log, browser time, so downloads do not overwrite each other
+    function logFileName(now) {
+        const host = (hostnameSaved && hostnameSaved.name) || 'esp32-nut';
+        const s = browserStamp(now);
+        return `${host}-${s.date}-${s.time.slice(0, 2)}${s.time.slice(3, 5)}.log`;
+    }
+
     if(btnDownload) {
         btnDownload.addEventListener('click', () => {
-            addLogEntry('INFO', 'Downloading logs...');
-            window.location.href = '/api/logs';
+            const name = logFileName(new Date());
+            const text = logEntries.map(e => logFileLine(e) + '\n').join('');
+            const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = name;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            // Freed later: some browsers read the blob after click() returns
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            addLogEntry('INFO', `Logs downloaded: ${name}`);
         });
     }
 
     // The terminal lines of "Export USB Diagnostics" come from its handler below (US-119)
 
 
-    // when: time of the entry on the device, converted to the browser clock (issue #60).
-    // timeText: "hh:mm:ss" of the board time (US-118), shown as it is; it wins over when
-    function addLogEntry(level, msg, when, timeText) {
-        if(!terminalOutput) return;
-        const now = when || new Date();
-        const timeStr = timeText ? `[${timeText}]` :
-            `[${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}]`;
-        
-        let levelClass = 'terminal-level-info';
-        if(level === 'WARN') levelClass = 'terminal-level-warn';
-        if(level === 'ERROR') levelClass = 'terminal-level-err';
+    const pad2 = (n) => String(n).padStart(2, '0');
 
-        const line = document.createElement('div');
-        line.className = 'terminal-line';
-        
-        // Escape HTML to prevent XSS
-        const escapeHtml = (text) => {
-            const div = document.createElement('div');
-            div.innerText = text;
-            return div.innerHTML;
+    // Date, time and milliseconds of a line in the browser time zone
+    function browserStamp(d) {
+        return {
+            date: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
+            time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`,
+            ms: String(d.getMilliseconds()).padStart(3, '0'),
         };
+    }
 
-        line.innerHTML = `<span class="terminal-time">${timeStr}</span><span class="${levelClass}">[${level}]</span> <span class="terminal-msg">${escapeHtml(msg)}</span>`;
-        
-        terminalOutput.appendChild(line);
-        terminalOutput.scrollTop = terminalOutput.scrollHeight;
+    // Time of a board line: the field board_time when the board has the time (US-118,
+    // "2026-11-05T09:12:03.007+01:00", time zone of Board Settings) taken as text, since a
+    // Date would bring it back to the browser zone; else its uptime turned into the browser
+    // clock (issue #60); else the time it was received
+    function logStamp(entry, uptimeMs, receivedAt) {
+        if (typeof entry.board_time === 'string') {
+            const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d{3}))?/.exec(entry.board_time);
+            if (m) return { date: m[1], time: m[2], ms: m[3] || '000' };
+        }
+        if (Number.isFinite(uptimeMs) && typeof entry.time === 'number') {
+            return browserStamp(new Date(receivedAt - Math.max(0, uptimeMs - entry.time)));
+        }
+        return browserStamp(new Date(receivedAt));
+    }
+
+    // Draws the entries with one DOM append and keeps at most LOG_MAX_LINES (US-128). The view
+    // follows the new lines only when the user is already at the bottom
+    function renderLogEntries(entries) {
+        if (!terminalOutput || entries.length === 0) return;
+        const el = terminalOutput;
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
+        const fragment = document.createDocumentFragment();
+        for (const e of entries) {
+            let levelClass = 'terminal-level-info';
+            if (e.level === 'WARN') levelClass = 'terminal-level-warn';
+            if (e.level === 'ERROR') levelClass = 'terminal-level-err';
+            const line = document.createElement('div');
+            line.className = 'terminal-line';
+            const time = document.createElement('span');
+            time.className = 'terminal-time';
+            time.textContent = `[${e.date} ${e.time}]`;
+            const level = document.createElement('span');
+            level.className = levelClass;
+            level.textContent = `[${e.level}]`;
+            const msg = document.createElement('span');
+            msg.className = 'terminal-msg';
+            msg.textContent = e.msg;
+            line.append(time, level, ' ', msg);
+            fragment.appendChild(line);
+        }
+        el.appendChild(fragment);
+        for (const e of entries) logEntries.push(e);
+
+        const excess = logEntries.length - LOG_MAX_LINES;
+        if (excess > 0) {
+            // Read only when the view must stay: each read lays out the whole terminal
+            const before = atBottom ? 0 : el.scrollHeight;
+            logEntries.splice(0, excess);
+            for (let i = 0; i < excess && el.firstElementChild; i++) el.firstElementChild.remove();
+            // The lines above the view are gone: the view moves up by their height
+            if (!atBottom) el.scrollTop -= before - el.scrollHeight;
+        }
+        if (atBottom) el.scrollTop = el.scrollHeight;
+    }
+
+    function logEntry(level, msg, stamp) {
+        return { level, msg, ...stamp };
+    }
+
+    // A line written by the page; stamp: time of the board line it stands for, else now
+    function addLogEntry(level, msg, stamp) {
+        renderLogEntries([logEntry(level, msg, stamp || browserStamp(new Date()))]);
     }
 
     let lastLogId = 0;
     let lastUptimeMs = null;
-
-    // US-118: "hh:mm:ss" of the field board_time ("2026-11-05T09:12:03.007+01:00", time zone
-    // of Board Settings), taken as text: a Date would bring it back to the browser zone
-    function boardTimeText(entry) {
-        if (typeof entry.board_time !== 'string') return null;
-        const m = /T(\d{2}):(\d{2}):(\d{2})/.exec(entry.board_time);
-        return m ? `${m[1]}:${m[2]}:${m[3]}` : null;
-    }
+    // US-128: true after the first list; before it, the board buffer is the starting point
+    // and the lines it no longer has are not "lost"
+    let logsFollowing = false;
 
     // US-065: one in-flight flag per poll loop, so a slow request delays only its own
     // loop (a shared flag skipped the first system-status poll behind /api/ups-vars)
     let logsInFlight = false;
 
+    // One GET /api/logs, only the lines after the id when it is not 0 (US-128): the list, the
+    // board uptime when it was built (X-Uptime-Ms) and when it arrived. null on a failed
+    // request or an answer that is not a list
+    async function requestLogs(after) {
+        const response = await apiFetch(after > 0 ? `/api/logs?after=${after}` : '/api/logs');
+        if (!response.ok) return null;
+        const rows = await response.json();
+        if (!Array.isArray(rows)) return null;
+        const uptimeHeader = response.headers.get('X-Uptime-Ms');
+        return {
+            rows: rows.filter(r => r && typeof r.id === 'number'),
+            uptimeMs: uptimeHeader !== null ? Number(uptimeHeader) : NaN,
+            receivedAt: Date.now(),
+        };
+    }
+
+    // US-128: runs on every tab of the UI while Auto-refresh is on, so the page keeps all the
+    // lines while it stays open
     async function fetchLogs() {
         if (sessionExpired) return;
-        if (!document.getElementById('content-logs').classList.contains('active')) return;
         if (logsInFlight) return;
-        
+
         logsInFlight = true;
         try {
-            const response = await apiFetch('/api/logs');
-            if (response.ok) {
-                const logs = await response.json();
-                const receivedAt = Date.now();
-                // Device uptime when the list was built: entry time (millis) -> wall clock
-                const uptimeHeader = response.headers.get('X-Uptime-Ms');
-                const uptimeMs = uptimeHeader !== null ? Number(uptimeHeader) : NaN;
+            let list = await requestLogs(lastLogId);
+            if (!list) return;
 
-                // After a device restart the IDs start again from 1 (issue #60)
-                const restarted = (Number.isFinite(uptimeMs) && lastUptimeMs !== null && uptimeMs < lastUptimeMs) ||
-                    (logs.length > 0 && logs[logs.length - 1].id < lastLogId);
-                if (Number.isFinite(uptimeMs)) lastUptimeMs = uptimeMs;
-                if (restarted) {
-                    addLogEntry('WARN', 'Device restarted');
-                    lastLogId = 0;
-                }
-
-                let maxId = lastLogId;
-                for (let i = 0; i < logs.length; i++) {
-                    if (logs[i].id > lastLogId) {
-                        // Board time when the board has it (US-118), else the browser clock
-                        const timeText = boardTimeText(logs[i]);
-                        const when = !timeText && Number.isFinite(uptimeMs) && typeof logs[i].time === 'number'
-                            ? new Date(receivedAt - Math.max(0, uptimeMs - logs[i].time))
-                            : undefined;
-                        addLogEntry(logs[i].level, logs[i].msg, when, timeText);
-                        if (logs[i].id > maxId) {
-                            maxId = logs[i].id;
-                        }
-                    }
-                }
-                lastLogId = maxId;
+            // After a device restart the IDs start again from 1 (issue #60)
+            const uptimeDropped = Number.isFinite(list.uptimeMs) && lastUptimeMs !== null && list.uptimeMs < lastUptimeMs;
+            const rows = list.rows;
+            const restarted = uptimeDropped || (rows.length > 0 && rows[rows.length - 1].id < lastLogId);
+            if (restarted && uptimeDropped && lastLogId > 0) {
+                // The new boot may already be past lastLogId: ?after gave only part of it
+                list = await requestLogs(0);
+                if (!list) return;
             }
+            if (Number.isFinite(list.uptimeMs)) lastUptimeMs = list.uptimeMs;
+
+            const base = restarted ? 0 : lastLogId;
+            const fresh = list.rows.filter(r => r.id > base);
+            const stamps = fresh.map(r => logStamp(r, list.uptimeMs, list.receivedAt));
+            // The lines of the page take the time of the board line that follows them
+            const pageStamp = stamps.length > 0 ? stamps[0] : browserStamp(new Date(list.receivedAt));
+
+            const batch = [];
+            if (restarted) batch.push(logEntry('WARN', 'Device restarted', pageStamp));
+            if (logsFollowing && fresh.length > 0 && fresh[0].id > base + 1) {
+                batch.push(logEntry('WARN', `${fresh[0].id - base - 1} lines lost`, pageStamp));
+            }
+            fresh.forEach((r, i) => batch.push(logEntry(String(r.level), String(r.msg ?? ''), stamps[i])));
+            renderLogEntries(batch);
+
+            lastLogId = fresh.reduce((max, r) => Math.max(max, r.id), base);
+            logsFollowing = true;
         } catch (error) {
             console.error('Error fetching logs:', error);
         } finally {
@@ -1487,7 +1697,7 @@ document.addEventListener('DOMContentLoaded', () => {
             netField(sec, 'ip', 'Waiting for address…', 'wait');
             netField(sec, 'gateway', NET_NONE, 'na');
             netField(sec, 'mac', netText(n.mac));
-            netField(sec, 'dhcp', n.dhcp ? 'On' : NET_NONE);
+            netField(sec, 'dhcp', n.dhcp ? 'On' : 'Off');
             netNotice(sec, 'warn', [{ b: 'Connecting to ' + netText(n.ssid) + '…' },
                 ' This usually takes a few seconds. If it does not connect, check the network name and security key below.']);
         } else {
@@ -1513,7 +1723,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 netField(sec, 'ip', 'Waiting for address…', 'wait');
                 netField(sec, 'gateway', NET_NONE, 'na');
                 netField(sec, 'mac', netText(n.mac));
-                netField(sec, 'dhcp', n.dhcp ? 'On' : NET_NONE);
+                netField(sec, 'dhcp', n.dhcp ? 'On' : 'Off');
                 netNotice(sec, 'warn', [{ b: 'Waiting for an address…' },
                     ' The cable is plugged in and the board is asking your router for an address (DHCP).']);
             }
@@ -1597,6 +1807,28 @@ document.addEventListener('DOMContentLoaded', () => {
     // While the board restarts the status bar keeps "Restarting...", not "Offline"
     let netRestarting = false;
 
+    // Restart after a save in the Network page: "Restarting..." in the status bar, then a
+    // countdown of `seconds` in `countdown` and a reload of the page, or `destination` when
+    // the board comes back at another address
+    function startNetRestartCountdown(countdown, seconds, destination) {
+        netRestarting = true;
+        const indWifi = document.getElementById('ind-wifi');
+        const lblWifi = document.getElementById('lbl-wifi');
+        if (indWifi) indWifi.className = 'status-indicator warning';
+        if (lblWifi) lblWifi.textContent = networkLabel + ': Restarting...';
+        let left = seconds;
+        countdown.textContent = left;
+        const timer = setInterval(() => {
+            left -= 1;
+            countdown.textContent = Math.max(0, left);
+            if (left <= 0) {
+                clearInterval(timer);
+                if (destination) window.location.assign(destination);
+                else window.location.reload();
+            }
+        }, 1000);
+    }
+
     const validateHostname = (v) => v === '' || HOSTNAME_RE.test(v);
 
     function renderHostname(h) {
@@ -1639,28 +1871,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function startHostnameRestart(custom) {
-        netRestarting = true;
         btnHostname.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg> Saved';
         btnHostname.classList.add('is-saved');
         btnHostname.disabled = true;
         hostnameInput.disabled = true;
         document.getElementById('hostname-new').textContent = custom || hostnameSaved.default;
         document.getElementById('hostname-success').hidden = false;
-        const indWifi = document.getElementById('ind-wifi');
-        const lblWifi = document.getElementById('lbl-wifi');
-        if (indWifi) indWifi.className = 'status-indicator warning';
-        if (lblWifi) lblWifi.textContent = networkLabel + ': Restarting...';
-        const countdown = document.getElementById('hostname-countdown');
-        let left = HOSTNAME_RESTART_S;
-        countdown.textContent = left;
-        const timer = setInterval(() => {
-            left -= 1;
-            countdown.textContent = Math.max(0, left);
-            if (left <= 0) {
-                clearInterval(timer);
-                window.location.reload();
-            }
-        }, 1000);
+        startNetRestartCountdown(document.getElementById('hostname-countdown'), HOSTNAME_RESTART_S);
     }
 
     if (hostnameInput && btnHostname) {
@@ -1719,6 +1936,258 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // --- Static IP section of the Network page (US-162, docs/mockups/US-162) ---
+    // Shown when /api/config has network.static_ip (every board, US-163): one configuration
+    // for the active link, Wi-Fi or Ethernet. POST {enabled, ip, mask, gateway, dns1, dns2}
+    // saves, {enabled:false} goes back to DHCP; the board restarts.
+    // Same parsing, rules and messages as StaticIp::parse() and StaticIp::validate()
+    const STATIC_IP_FIELDS = ['ip', 'mask', 'gateway', 'dns1', 'dns2'];
+    const STATIC_IP_ID = { ip: 'address', mask: 'mask', gateway: 'gateway', dns1: 'dns1', dns2: 'dns2' };
+    const STATIC_IP_MSG = {
+        ip: 'Invalid IP address',
+        mask: 'Invalid subnet mask: use a contiguous mask from /1 (128.0.0.0) to /30 (255.255.255.252)',
+        gateway: 'Invalid gateway',
+        outside: 'The IP address must be in the same subnet as the gateway',
+        network: 'The IP address cannot be the network address',
+        broadcast: 'The IP address cannot be the broadcast address',
+        same: 'The IP address cannot be the same as the gateway',
+        dns1: 'Invalid primary DNS server',
+        dns2: 'Invalid secondary DNS server'
+    };
+    const STATIC_IP_RESTART_S = 15;      // as the Hostname section
+    const STATIC_IP_RE = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
+    const staticIpSection = document.getElementById('sec-static-ip');
+    const staticIpForm = document.getElementById('static-ip-form');
+    const staticIpToggle = document.getElementById('static-ip-enabled');
+    const btnStaticIp = document.getElementById('btn-static-ip');
+    const STATIC_IP_BTN_IDLE = btnStaticIp ? btnStaticIp.innerHTML : '';
+    let staticIpSaved = null;            // network.static_ip of /api/config
+    let staticIpNoChangeTimer = null;
+
+    const staticIpInput = (f) => document.getElementById('static-ip-' + STATIC_IP_ID[f]);
+    const staticIpErrBox = (f) => document.getElementById('err-static-ip-' + STATIC_IP_ID[f]);
+
+    // Dotted quad in host order (first octet in the high byte), null when not valid
+    function parseStaticIp(text) {
+        const m = STATIC_IP_RE.exec(text);
+        if (!m) return null;
+        const o = m.slice(1).map(Number);
+        if (o.some(v => v > 255)) return null;
+        return ((o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]) >>> 0;
+    }
+
+    function staticIpPrefix(mask) {
+        const inverted = (~mask) >>> 0;
+        if ((inverted & (inverted + 1)) !== 0) return -1;   // not contiguous
+        return 32 - Math.log2(inverted + 1);
+    }
+
+    const isUnicastHost = (a) => { const first = a >>> 24; return first !== 0 && first !== 127 && first < 224; };
+
+    // The first rule that fails, as {field, message}; null when the values can be saved
+    function validateStaticIp(v) {
+        const a = {};
+        for (const f of STATIC_IP_FIELDS) {
+            if (f === 'dns2' && v.dns2 === '') { a.dns2 = 0; continue; }
+            a[f] = parseStaticIp(v[f]);
+            if (a[f] === null) return { field: f, message: STATIC_IP_MSG[f] };
+        }
+        const prefix = staticIpPrefix(a.mask);
+        const host = (~a.mask) >>> 0;
+        const isNetwork = (x) => ((x & host) >>> 0) === 0;
+        const isBroadcast = (x) => ((x | a.mask) >>> 0) === 0xFFFFFFFF;
+        if (!isUnicastHost(a.ip)) return { field: 'ip', message: STATIC_IP_MSG.ip };
+        if (prefix < 1 || prefix > 30) return { field: 'mask', message: STATIC_IP_MSG.mask };
+        if (!isUnicastHost(a.gateway)) return { field: 'gateway', message: STATIC_IP_MSG.gateway };
+        if (((a.ip & a.mask) >>> 0) !== ((a.gateway & a.mask) >>> 0)) return { field: 'ip', message: STATIC_IP_MSG.outside };
+        if (isNetwork(a.ip)) return { field: 'ip', message: STATIC_IP_MSG.network };
+        if (isBroadcast(a.ip)) return { field: 'ip', message: STATIC_IP_MSG.broadcast };
+        if (a.ip === a.gateway) return { field: 'ip', message: STATIC_IP_MSG.same };
+        if (isNetwork(a.gateway) || isBroadcast(a.gateway)) return { field: 'gateway', message: STATIC_IP_MSG.gateway };
+        if (!isUnicastHost(a.dns1)) return { field: 'dns1', message: STATIC_IP_MSG.dns1 };
+        if (a.dns2 !== 0 && !isUnicastHost(a.dns2)) return { field: 'dns2', message: STATIC_IP_MSG.dns2 };
+        return null;
+    }
+
+    // Text with <code> parts: [string | {code}], built without innerHTML
+    function setRichText(el, parts) {
+        el.textContent = '';
+        parts.forEach(p => {
+            if (typeof p === 'string') { el.appendChild(document.createTextNode(p)); return; }
+            const node = document.createElement(p.code !== undefined ? 'code' : (p.b !== undefined ? 'strong' : 'span'));
+            if (p.countdown) { node.className = 'countdown'; node.id = 'static-ip-countdown'; }
+            node.textContent = p.code !== undefined ? p.code : (p.b !== undefined ? p.b : p.text);
+            el.appendChild(node);
+        });
+    }
+
+    function setStaticIpToggle(on) {
+        staticIpToggle.checked = on;
+        const state = document.getElementById('static-ip-state');
+        state.textContent = on ? 'On' : 'Off';
+        state.classList.toggle('on', on);
+        staticIpForm.classList.toggle('is-off', !on);
+        STATIC_IP_FIELDS.forEach(f => { staticIpInput(f).disabled = !on; });
+    }
+
+    function setStaticIpFieldError(f, message, outlineOnly) {
+        const input = staticIpInput(f);
+        const box = staticIpErrBox(f);
+        input.classList.toggle('invalid', !!message);
+        if (message) input.setAttribute('aria-invalid', 'true');
+        else input.removeAttribute('aria-invalid');
+        box.textContent = message && !outlineOnly ? message : '';
+        box.hidden = !message || !!outlineOnly;
+    }
+
+    function clearStaticIpErrors() {
+        STATIC_IP_FIELDS.forEach(f => setStaticIpFieldError(f, null));
+        document.getElementById('static-ip-error').hidden = true;
+    }
+
+    function showStaticIpApiError(message, field) {
+        document.getElementById('static-ip-error-text').textContent = message;
+        document.getElementById('static-ip-error').hidden = false;
+        if (STATIC_IP_ID[field]) setStaticIpFieldError(field, message, true);
+    }
+
+    // Scope note: the active link (Ethernet only on boards without Wi-Fi); amber when the
+    // session does not use the saved static IP (access point or recovery window, US-163)
+    function renderStaticIpNote(paused, hasWifi) {
+        let cls = 'info';
+        let parts = [hasWifi ? 'Applies to the active connection, Wi-Fi or Ethernet: one configuration for both.'
+            : 'Applies to the Ethernet connection.'];
+        if (paused) {
+            cls = 'warning';
+            parts = [{ b: 'Static IP paused for this session' }, ' (double reset). Correct the values or turn the switch' +
+                ' off, then save; otherwise the next restart uses them again.'];
+        }
+        document.getElementById('static-ip-note').className = 'auth-alert static-ip-note ' + cls;
+        setRichText(document.getElementById('static-ip-note-text'), parts);
+    }
+
+    // The way back from a wrong address: the access point with Wi-Fi, the recovery window
+    // with DHCP without it (US-091, US-163)
+    function renderStaticIpHelp(hasWifi) {
+        setRichText(document.getElementById('static-ip-help'), ['Saving restarts the board. ', { b: 'Wrong address?' },
+            hasWifi ? ' Reset the board twice within 3 seconds: it opens the access point and you can turn this off.'
+                : ' Reset the board twice within 3 seconds: it restarts with DHCP and opens the recovery window, so' +
+                ' you can turn this off from the address your router gives it.']);
+    }
+
+    // s: network.static_ip of /api/config; hasWifi: the board has Wi-Fi (network.type)
+    function renderStaticIp(s, hasWifi) {
+        if (!staticIpSection || !s) return;
+        staticIpSaved = {
+            enabled: s.enabled === true,
+            ip: s.ip || '', mask: s.mask || '', gateway: s.gateway || '', dns1: s.dns1 || '', dns2: s.dns2 || ''
+        };
+        // US-164: the Time section disables the NTP server from DHCP while this session
+        // uses the static IP (paused: saved but not used, double reset)
+        document.dispatchEvent(new CustomEvent('static-ip-state', {
+            detail: { inUse: staticIpSaved.enabled && s.paused !== true }
+        }));
+        const mode = document.getElementById('static-ip-mode');
+        mode.textContent = staticIpSaved.enabled ? 'Static' : 'DHCP';
+        mode.classList.toggle('custom', staticIpSaved.enabled);
+        STATIC_IP_FIELDS.forEach(f => { staticIpInput(f).value = staticIpSaved[f]; });
+        setStaticIpToggle(staticIpSaved.enabled);
+        renderStaticIpNote(s.paused === true, hasWifi);
+        renderStaticIpHelp(hasWifi);
+        staticIpSection.hidden = false;
+    }
+
+    function setStaticIpBusy(busy) {
+        btnStaticIp.disabled = busy;
+        staticIpToggle.disabled = busy;
+        STATIC_IP_FIELDS.forEach(f => { staticIpInput(f).disabled = busy || !staticIpToggle.checked; });
+    }
+
+    function showStaticIpNoChanges() {
+        btnStaticIp.innerHTML = 'No changes';
+        clearTimeout(staticIpNoChangeTimer);
+        staticIpNoChangeTimer = setTimeout(() => { btnStaticIp.innerHTML = STATIC_IP_BTN_IDLE; }, HOSTNAME_NO_CHANGE_MS);
+    }
+
+    function startStaticIpRestart(next) {
+        btnStaticIp.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg> Saved';
+        btnStaticIp.classList.add('is-saved');
+        setStaticIpBusy(true);
+        const countdown = { countdown: true, text: String(STATIC_IP_RESTART_S) };
+        const name = (hostnameSaved && hostnameSaved.name) || 'esp32-nut';
+        setRichText(document.getElementById('static-ip-success-text'), next.enabled
+            ? ['Saved. The board is restarting at ', { code: next.ip }, ', this page opens ',
+                { code: 'http://' + next.ip }, ' in ', countdown, ' s.']
+            : ['Saved. The board is restarting with DHCP, this page reloads in ', countdown,
+                ' s. If the address changes, find the board in your router as ', { code: name }, '.']);
+        document.getElementById('static-ip-success').hidden = false;
+        startNetRestartCountdown(document.getElementById('static-ip-countdown'), STATIC_IP_RESTART_S,
+            next.enabled ? 'http://' + next.ip + '/' : null);
+    }
+
+    if (staticIpSection && staticIpForm && staticIpToggle && btnStaticIp) {
+        STATIC_IP_FIELDS.forEach(f => staticIpInput(f).addEventListener('input', () => {
+            setStaticIpFieldError(f, null);
+            document.getElementById('static-ip-error').hidden = true;
+            if (!btnStaticIp.disabled) {
+                clearTimeout(staticIpNoChangeTimer);
+                btnStaticIp.innerHTML = STATIC_IP_BTN_IDLE;
+            }
+        }));
+        staticIpToggle.addEventListener('change', () => {
+            setStaticIpToggle(staticIpToggle.checked);
+            clearStaticIpErrors();
+            if (staticIpToggle.checked && staticIpInput('ip').value === '') staticIpInput('ip').focus();
+        });
+        staticIpForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (btnStaticIp.disabled) return;
+            clearStaticIpErrors();
+            const next = { enabled: staticIpToggle.checked };
+            if (next.enabled) {
+                STATIC_IP_FIELDS.forEach(f => {
+                    next[f] = staticIpInput(f).value.trim();
+                    staticIpInput(f).value = next[f];
+                });
+                const err = validateStaticIp(next);
+                if (err) {
+                    setStaticIpFieldError(err.field, err.message);
+                    staticIpInput(err.field).focus();
+                    return;
+                }
+            }
+            btnStaticIp.innerHTML = '<div class="spinner" style="width:14px;height:14px;border-width:1px;"></div> Saving...';
+            setStaticIpBusy(true);
+            let data = null;
+            let ok = false;
+            try {
+                const res = await apiFetch('/api/network/static-ip', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(next)
+                });
+                ok = res.ok;
+                data = await res.json().catch(() => null);
+            } catch (err) {
+                console.error('Static IP save error:', err);
+            }
+            if (!ok || !data || !data.success) {
+                btnStaticIp.innerHTML = STATIC_IP_BTN_IDLE;
+                setStaticIpBusy(false);
+                showStaticIpApiError(data && typeof data.error === 'string' ? data.error : 'Could not save the static IP.',
+                    data && data.field);
+                return;
+            }
+            // restart:false: the same values were already saved
+            if (data.restart) {
+                startStaticIpRestart(next);
+            } else {
+                setStaticIpBusy(false);
+                showStaticIpNoChanges();
+            }
+        });
+    }
+
     // --- W5500 section of the Network page (US-126, docs/mockups/US-126) ---
     // GET /api/network/eth when the page loads: the section appears only with a 200 answer
     // and available:true (404 on the P4). POST {enabled, pins} saves; the board restarts.
@@ -1737,6 +2206,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnW5500 = document.getElementById('btn-w5500');
     const W5500_BTN_IDLE = btnW5500 ? btnW5500.innerHTML : '';
     let w5500Strapping = [];
+    let w5500LedPins = [];  // US-171: allowed, the status LED stays off
     let w5500NoChangeTimer = null;
     const w5500Input = (f) => document.getElementById('w5500-' + f);
     const w5500Cell = (f) => w5500Input(f).closest('.pin-cell');
@@ -1817,16 +2287,29 @@ document.addEventListener('DOMContentLoaded', () => {
         return out;
     }
 
-    // Wire glow and strapping note, live while typing (strapping[] of the GET)
+    // Wire glow, strapping and status LED notes, live while typing (strapping[] and
+    // led_pins[] of the GET)
     function refreshW5500Pins() {
         const pins = readW5500Pins();
         const straps = [];
+        const leds = [];
         W5500_PINS.forEach(f => {
             w5500Cell(f).classList.toggle('is-set', pins[f] !== null);
             const isStrap = pins[f] !== null && w5500Strapping.includes(pins[f]);
             w5500Cell(f).classList.toggle('strap', isStrap);
             if (isStrap) straps.push(`GPIO ${pins[f]} (${W5500_LABEL[f]})`);
+            if (pins[f] !== null && w5500LedPins.includes(pins[f])) leds.push(`GPIO ${pins[f]} (${W5500_LABEL[f]})`);
         });
+        const ledBox = document.getElementById('w5500-ledpin');
+        if (leds.length) {
+            w5500Text(document.getElementById('w5500-ledpin-text'), [
+                { b: `${leds.join(', ')} ${leds.length > 1 ? 'are status LED pins' : 'is a status LED pin'}.` },
+                ' The status LED stays off while the W5500 is enabled; you can still save.'
+            ]);
+            ledBox.hidden = false;
+        } else {
+            ledBox.hidden = true;
+        }
         const box = document.getElementById('w5500-strapping');
         if (straps.length) {
             w5500Text(document.getElementById('w5500-strapping-text'), [
@@ -1873,6 +2356,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function renderW5500(data) {
         w5500Strapping = Array.isArray(data.strapping) ? data.strapping : [];
+        w5500LedPins = Array.isArray(data.led_pins) ? data.led_pins : [];
         const status = data.status || {};
         const st = document.getElementById('w5500-status');
         const stText = document.getElementById('w5500-status-text');
@@ -1918,26 +2402,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function startW5500Restart() {
-        netRestarting = true;
         btnW5500.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg> Saved';
         btnW5500.classList.add('is-saved');
         setW5500Disabled(true);
         document.getElementById('w5500-success').hidden = false;
-        const indWifi = document.getElementById('ind-wifi');
-        const lblWifi = document.getElementById('lbl-wifi');
-        if (indWifi) indWifi.className = 'status-indicator warning';
-        if (lblWifi) lblWifi.textContent = networkLabel + ': Restarting...';
-        const countdown = document.getElementById('w5500-countdown');
-        let left = W5500_RESTART_S;
-        countdown.textContent = left;
-        const timer = setInterval(() => {
-            left -= 1;
-            countdown.textContent = Math.max(0, left);
-            if (left <= 0) {
-                clearInterval(timer);
-                window.location.reload();
-            }
-        }, 1000);
+        startNetRestartCountdown(document.getElementById('w5500-countdown'), W5500_RESTART_S);
     }
 
     if (w5500Section && w5500Form && btnW5500) {
@@ -2016,6 +2485,11 @@ document.addEventListener('DOMContentLoaded', () => {
             showNetworkSections(data.network);
             // Hostname in use, saved and default (US-113)
             if (data.network && data.network.hostname) renderHostname(data.network.hostname);
+            // Saved static IP (US-162), every board (US-163); network.type is "ethernet" only
+            // on boards without Wi-Fi
+            if (data.network && data.network.static_ip) {
+                renderStaticIp(data.network.static_ip, data.network.type !== 'ethernet');
+            }
             if (data.wifi && data.wifi.mode === 'STA' && data.wifi.ssid) {
                 if (!ssidInput.value) {
                     ssidInput.value = data.wifi.ssid;
@@ -2059,9 +2533,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (elStatus) elStatus.innerText = data['ups.status'] || '--';
 
         if (elCharge) {
-            const charge = data['battery.charge'] || 0;
-            elCharge.innerText = charge;
-            if (barCharge) barCharge.style.width = `${charge}%`;
+            const charge = data['battery.charge'];
+            elCharge.innerText = charge ?? '--';
+            if (barCharge) barCharge.style.width = `${charge ?? 0}%`;
         }
 
         if (elLoad) {
@@ -2339,13 +2813,22 @@ document.addEventListener('DOMContentLoaded', () => {
             // Q* UPS whose USB transport is not ported yet (issues #91 and #28): _unsupported is
             // "Q* UPS (USB transport: sgs)", shown as "Q* UPS recognized (USB transport: ...)".
             // krauler, fabula, hunnox and cypress are ported: those UPS units never get here.
+            // A USB serial device (ADR 0014) is "USB serial: XR21V141x (04E2:1410)": recognized, but
+            // the Q* driver could not be started on it (line settings refused, a HID UPS bound).
             const unsupportedBanner = document.getElementById('unsupported-ups-banner');
             if (unsupportedBanner) {
                 if (data._unsupported) {
-                    const device = String(data._unsupported).replace(/^(.*?) \(/, '$1 recognized (');
-                    document.getElementById('unsupported-ups-text').textContent = device +
-                        ': not supported yet. So far only the krauler, fabula, hunnox and cypress USB transports work.' +
-                        'Please open an issue on GitHub and attach the USB Diagnostics export (System Logs tab).';
+                    const text = String(data._unsupported);
+                    let message;
+                    if (text.startsWith('USB serial: ')) {
+                        message = text + ' recognized, but no UPS protocol could be started on it. ' +
+                            'The System Log and the USB Diagnostics export (System Logs tab) say why.';
+                    } else {
+                        message = text.replace(/^(.*?) \(/, '$1 recognized (') +
+                            ': not supported yet. So far only the krauler, fabula, hunnox and cypress USB transports work.' +
+                            'Please open an issue on GitHub and attach the USB Diagnostics export (System Logs tab).';
+                    }
+                    document.getElementById('unsupported-ups-text').textContent = message;
                     unsupportedBanner.style.display = 'block';
                 } else {
                     unsupportedBanner.style.display = 'none';
@@ -3064,13 +3547,31 @@ document.addEventListener('DOMContentLoaded', () => {
         loadSettings();
     }
 
-    function renderUpdateNotice(data) {
+    // US-155: the browser asks GitHub for the latest release, once per page load, after the
+    // first /api/system-status that answered. The board never connects to GitHub. No banner
+    // for builds without a release version or with the check turned off in Board Settings
+    let firmwareReleaseChecked = false;
+    async function checkFirmwareRelease() {
+        if (firmwareReleaseChecked) return;
+        firmwareReleaseChecked = true;
         const banner = document.getElementById('update-banner');
-        if (!banner) return;
-        const upd = data.update || {};
-        const show = upd.available === true && typeof upd.latest === 'string' && upd.latest !== '';
-        if (show) banner.textContent = 'Firmware ' + upd.latest + ' is available. Open Firmware OTA to install it.';
-        banner.hidden = !show;
+        if (!banner || !window.ReleaseCheck) return;
+        try {
+            const res = await apiFetch('/api/update', { cache: 'no-store' });
+            if (!res.ok) return;
+            const info = await res.json();
+            if (!info || info.auto_check !== true || info.release_build !== true) return;
+            const result = await ReleaseCheck.latest(info.repo);
+            if (result.ok && ReleaseCheck.isNewer(info.current, result.tag)) {
+                banner.textContent = 'Firmware ' + result.tag + ' is available. Open Firmware OTA to download it.';
+                banner.hidden = false;
+            } else if (!result.ok) {
+                // The detailed message is on the Firmware OTA page
+                console.warn('Firmware update check: ' + ReleaseCheck.errorText(result));
+            }
+        } catch (err) {
+            console.warn('Firmware update check failed', err);
+        }
     }
 
     // Issue #47: surface crash diagnostics without a serial console
@@ -3158,9 +3659,100 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    // Clock row of the sidebar, from "time" of /api/system-status: green when the board has the
+    // network time and a zone other than UTC, amber when the time is missing or the zone is still
+    // UTC (what a full erase leaves, and why the times in the logs look wrong). No "time"
+    // (older firmware) shows "--". A click opens the Time settings
+    function renderTime(data) {
+        const lbl = document.getElementById('lbl-time');
+        const ind = document.getElementById('ind-time');
+        const item = document.getElementById('status-time');
+        if (!lbl || !ind || !item) return;
+        const t = data && data.time;
+        let text = 'Time: --';
+        let cls = 'off';
+        let title = '';
+        if (t && t.synced === true && typeof t.local === 'string') {
+            const zone = typeof t.zone === 'string' && t.zone !== '' ? t.zone : 'UTC';
+            text = 'Time: ' + t.local + (t.abbr ? ' ' + t.abbr : '');
+            if (zone === 'UTC') {
+                cls = 'warning';
+                title = 'The time zone is UTC. Click to choose yours in the Time settings.';
+            } else {
+                cls = 'success';
+                title = 'Board time in ' + zone + '. Click to open the Time settings.';
+            }
+        } else if (t) {
+            text = 'Time: not synced';
+            cls = 'warning';
+            title = 'The board has no network time (NTP off, no internet, or still starting). The times in the logs need it. Click to open the Time settings.';
+        }
+        lbl.textContent = text;
+        ind.className = 'status-indicator ' + cls;
+        if (title) item.title = title;
+        else item.removeAttribute('title');
+    }
+
+    const statusTime = document.getElementById('status-time');
+    if (statusTime) {
+        // Stops the scroll of the last click, if it is still running
+        let stopTimeScroll = null;
+        const openTimeSettings = () => {
+            if (stopTimeScroll) stopTimeScroll();
+            const tab = document.querySelector('.tab[data-target="board"]');
+            if (tab) tab.click();
+            // The Board page fills in as its data arrives and the layout moves: scroll to the Time
+            // section a few times, and stop as soon as the user does something (wheel, touch,
+            // mouse button, also on the scrollbar, or a key such as PageDown). The listeners start
+            // after the current event, so the click or the Enter that opened the settings does
+            // not stop it, and are removed with the last scroll
+            const userEvents = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+            const timers = [];
+            const stop = () => {
+                timers.forEach(clearTimeout);
+                userEvents.forEach(ev => window.removeEventListener(ev, stop, true));
+                stopTimeScroll = null;
+            };
+            timers.push(setTimeout(() => {
+                userEvents.forEach(ev => window.addEventListener(ev, stop, { capture: true, passive: true }));
+            }, 0));
+            const delays = [150, 900, 2200];
+            delays.forEach((ms, i) => timers.push(setTimeout(() => {
+                const section = document.getElementById('time-section');
+                if (section) section.scrollIntoView({ block: 'start' });
+                if (i === delays.length - 1) stop();
+            }, ms)));
+            stopTimeScroll = stop;
+        };
+        statusTime.addEventListener('click', openTimeSettings);
+        statusTime.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTimeSettings(); }
+        });
+    }
+
     let statusInFlight = false;
     // "Ethernet" on boards without Wi-Fi, from /api/system-status (US-092)
     let networkLabel = 'Wi-Fi';
+    // PR #177: die temperature, sent only with a valid reading (boards without the sensor
+    // never send it). Steady colours: green, amber from 70 °C, red from 85 °C.
+    const CHIP_TEMP_WARM_C = 70;
+    const CHIP_TEMP_HOT_C = 85;
+
+    function chipTemperatureLevel(celsius) {
+        if (celsius >= CHIP_TEMP_HOT_C) return 'danger';
+        if (celsius >= CHIP_TEMP_WARM_C) return 'warning';
+        return 'success';
+    }
+
+    function renderChipTemperature(celsius) {
+        const item = document.getElementById('chip-temp-item');
+        if (!item) return;
+        item.hidden = !Number.isFinite(celsius);
+        if (item.hidden) return;
+        document.getElementById('lbl-chip-temp').textContent = 'Chip: ' + celsius.toFixed(1) + ' °C';
+        document.getElementById('ind-chip-temp').className =
+            'status-indicator ' + chipTemperatureLevel(celsius) + ' steady';
+    }
 
     async function fetchSystemStatus() {
         if (sessionExpired) return;
@@ -3193,8 +3785,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             renderDiagnostics(data);
             renderUptime(data);
-            renderUpdateNotice(data);
+            renderTime(data);
+            checkFirmwareRelease();
             renderNetworkStatus(data.network);
+
+            renderChipTemperature(data.diagnostics && data.diagnostics.chip_temperature_celsius);
 
             if (lblUps && data.ups) {
                 lblUps.textContent = 'UPS: ' + data.ups.status + (data.ups.stale ? ' (stale)' : '');
@@ -3235,6 +3830,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (lblUps) lblUps.textContent = 'UPS: Offline';
             if (indUps) indUps.className = 'status-indicator danger';
             renderUptime(null);
+            renderTime(null);
             renderNetworkOffline();
         } finally {
             statusInFlight = false;
@@ -3910,6 +4506,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // ---------- US-138: Q* driver options, applied without a restart ----------
         const qxSelect = B('qx-protocol');
         const qxSwitch = B('qx-novendor');
+        const qxOnePack = B('qx-onepack'); // US-153
         const btnSaveQx = B('btn-save-qx');
         const qxResult = B('qx-result');
         // While the protocol is not detected yet and the Board tab stays open, GET /api/board
@@ -3927,6 +4524,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return {
                 protocol: typeof q.protocol === 'string' ? q.protocol : '',
                 novendor: q.novendor === true,
+                onePack: q.battery_voltage_reports_one_pack === true,
                 protocols: Array.isArray(q.protocols)
                     ? q.protocols.filter(p => typeof p === 'string' && p !== '') : [],
                 detected: typeof q.detected === 'string' ? q.detected : ''
@@ -3935,15 +4533,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function qxDirty() {
             const q = qxState();
-            return !!q && (qxSelect.value !== q.protocol || qxSwitch.checked !== q.novendor);
+            return !!q && (qxSelect.value !== q.protocol || qxSwitch.checked !== q.novendor ||
+                qxOnePack.checked !== q.onePack);
         }
 
         function refreshQxControls() {
             const on = qxSwitch.checked;
             B('qx-novendor-state').textContent = on ? 'On' : 'Off';
             B('qx-novendor-state').classList.toggle('on', on);
+            const onePack = qxOnePack.checked;
+            B('qx-onepack-state').textContent = onePack ? 'On' : 'Off';
+            B('qx-onepack-state').classList.toggle('on', onePack);
             qxSelect.disabled = qxBusy;
             qxSwitch.disabled = qxBusy;
+            qxOnePack.disabled = qxBusy;
             btnSaveQx.disabled = qxBusy || !qxDirty();
         }
 
@@ -3969,6 +4572,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // A saved name the list does not have (older firmware): shown as automatic
             qxSelect.value = q.protocols.includes(q.protocol) ? q.protocol : '';
             qxSwitch.checked = q.novendor;
+            qxOnePack.checked = q.onePack;
             renderQxDetected(q.detected);
             refreshQxControls();
             scheduleQxRefresh();
@@ -4045,11 +4649,19 @@ document.addEventListener('DOMContentLoaded', () => {
             B('qx-error').hidden = true;
             refreshQxControls();
         });
+        qxOnePack.addEventListener('change', () => {
+            B('qx-error').hidden = true;
+            refreshQxControls();
+        });
 
         B('qx-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             if (!board || qxBusy || !qxDirty()) return;
-            const payload = { qx_protocol: qxSelect.value, qx_novendor: qxSwitch.checked };
+            const payload = {
+                qx_protocol: qxSelect.value,
+                qx_novendor: qxSwitch.checked,
+                qx_battery_voltage_reports_one_pack: qxOnePack.checked
+            };
             B('qx-error').hidden = true;
             clearQxResult();
             qxBusy = true;
@@ -4059,6 +4671,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (r.ok) {
                 board.qx.protocol = payload.qx_protocol;
                 board.qx.novendor = payload.qx_novendor;
+                board.qx.battery_voltage_reports_one_pack = payload.qx_battery_voltage_reports_one_pack;
                 // The detection starts again on the board
                 board.qx.detected = '';
                 renderQx();
@@ -4308,7 +4921,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (activeTab && activeTab.getAttribute('data-target') === 'board') loadBoard();
     }
 
-    // --- Firmware updates section of Board Settings: GET /api/update when the tab opens,
+    // --- Firmware updates section of Board Settings (US-155: "Check for updates when the Web UI
+    // opens", stored on the board for every browser): GET /api/update when the tab opens,
     // POST /api/update/settings on each change of the switch ---
     const fwcheckSwitch = document.getElementById('fwcheck-on');
     if (fwcheckSwitch) {
@@ -4377,7 +4991,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (message === null) {
                 fwcheckOn = on;
                 F('fwcheck-result').className = 'cmd-result success';
-                F('fwcheck-result').textContent = on ? '✓ Daily update check on · saved' : '✓ Daily update check off · saved';
+                F('fwcheck-result').textContent = on ? '✓ Update check on · saved' : '✓ Update check off · saved';
                 fwcheckTimer = setTimeout(() => { F('fwcheck-result').textContent = ''; }, 4000);
             } else {
                 fwcheckError(message);
@@ -4428,6 +5042,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let timeLoadSeq = 0;
         let zonesKey = '';
         let timeTimers = [];
+        let staticIpInUse = false;  // US-164: "static-ip-state" of the Static IP section
 
         // Same rule as validNtpServer() of the firmware
         function validServer(h) {
@@ -4456,8 +5071,10 @@ document.addEventListener('DOMContentLoaded', () => {
             T('time-ntp').checked = on;
             T('time-ntp-state').textContent = on ? 'On' : 'Off';
             T('time-ntp-state').classList.toggle('on', on);
-            // US-145: the DHCP option needs NTP; it keeps its value while disabled
-            T('time-dhcp').disabled = !on;
+            // US-145: the DHCP option needs NTP, US-164: and a DHCP client (no static IP); it
+            // keeps its value while disabled
+            T('time-dhcp').disabled = !on || staticIpInUse;
+            T('time-dhcp-static').hidden = !staticIpInUse;
         }
 
         function setDhcpSwitch(on) {
@@ -4536,6 +5153,8 @@ document.addEventListener('DOMContentLoaded', () => {
             main.className = 'main';
             main.textContent = `${server} ${st.origin === 'dhcp' ? '(from DHCP)' : '(configured)'}`;
             el.appendChild(main);
+            // US-164: no DHCP note with a static IP, the board runs no DHCP client
+            if (staticIpInUse) return;
             const dhcpServer = typeof st.dhcp_server === 'string' ? st.dhcp_server : '';
             let note = '';
             if (st.dhcp === 'none') note = 'DHCP gave no server';
@@ -4666,6 +5285,12 @@ document.addEventListener('DOMContentLoaded', () => {
         T('time-server').addEventListener('input', edited);
         T('time-zone').addEventListener('change', edited);
         T('time-form').addEventListener('submit', saveTime);
+        // US-164: /api/config and /api/time answer in any order
+        document.addEventListener('static-ip-state', (e) => {
+            staticIpInUse = e.detail.inUse === true;
+            setSwitch(T('time-ntp').checked);
+            if (time) renderSource(time.status || {});
+        });
 
         // Every opening of the tab; then the state every 10 s while it is visible
         tabs.forEach(tab => tab.addEventListener('click', () => {

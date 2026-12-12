@@ -3,21 +3,28 @@
 #include "network/web_config_server.h"
 #include "core/app_logger.h"
 #include "core/crash_diag.h"
+#include "core/mem_diag.h"
+#include "core/task_stack_probe.h"
+#include "core/diag_log_policy.h"
+#include "core/chip_temperature.h"
 #include "core/driver_var_store.h"
 #include <Preferences.h>
 #include "esp_task_wdt.h"
 #include "esp_heap_caps.h"
 #include "RestartPolicy.h"
+#include "UpsEventLog.h"
+#include "UpsStatusLine.h"
 #include "ApIdleTimeout.h"
 #include "board/board.h"
 #include "core/board_settings_store.h"
 #include "core/hostname_store.h"
+#include "core/static_ip_store.h"
 #include "core/eth_spi_store.h"
 #include "core/nut_override_store.h"
 #include "core/auto_shutdown.h"
 #include "NetBootPlan.h"
 #include "core/log_dispatcher.h"
-#include "core/update_service.h"
+#include "core/update_settings.h"
 #include "core/log_settings_store.h"
 #include "network/syslog_output.h"
 #include "network/ntp_clock.h"
@@ -30,23 +37,29 @@ NUTServer nut_server;
 DiagnosticLED diagnostic_led;
 WebConfigServer web_server(config_mgr);
 
+// Internal temperature sensor, read from loop() (PR #177)
+static ChipTemperature chip_temperature;
+
 // Driver-side variables written with SET VAR (ups.delay.*, outlet.*.desc), NVS "nutrw" (US-067)
 static NvsDriverVarStore driver_var_store;
 
 // Status LED and UPS USB port chosen in the Board page, NVS "board" (US-094)
 static BoardSettingsStore board_settings_store;
 static HostnameStore hostname_store;
+static StaticIpStore static_ip_store;  // US-162
 static EthSpiStore eth_spi_store;  // US-126
 
 // Custom variables of the NUT Server page, NVS "nutovr" (US-115). Read by the NUT server
 // and replaced by the web server, both from loop(): no lock needed
 static NvsNutOverrideStore nut_override_store;
 static std::vector<NutOverride> nut_overrides;
+// ignorelb of the NUT Server page (US-158), same namespace, same readers and writer
+static bool nut_ignorelb = false;
 
 // Remote logging (US-116, ADR 0012): queue + log task, syslog output, settings in NVS
 // "logout"
 static LogDispatcher log_dispatcher;
-static UpdateService update_service;
+static UpdateSettings update_settings;
 static SyslogOutput syslog_output;
 static LogSettingsStore log_settings_store;
 
@@ -77,6 +90,95 @@ static void checkAutoShutdown() {
         AppLogger::log("WARN", "[CMD] Automatic shutdown: shutdown.default not run, "
                                "no new attempt until the UPS is back on line");
     }
+}
+
+// [UPS] status line only when something changes, plus a reminder (US-129), and the WARN
+// event lines of a power outage (US-130)
+static UpsStatusLine ups_status_line;
+static UpsEventLog ups_event_log;
+static const uint32_t UPS_STATUS_CHECK_MS = 1000;
+
+static void readFloat(const UPSData& data, const char* key, bool& has, float& value) {
+    has = data.hasKey(key);
+    if (has) value = data.getFloat(key);
+}
+
+static void readUpsSample(UpsStatusSample& s) {
+    {
+        // The data lock lasts until the end of the block: not held while logging
+        auto ups_data = usb_ups.getUPSData();
+        const UPSData& data = ups_data.get();
+        readFloat(data, "battery.charge", s.hasCharge, s.charge);
+        readFloat(data, "battery.runtime", s.hasRuntime, s.runtime);
+        readFloat(data, "ups.load", s.hasLoad, s.load);
+        readFloat(data, "input.voltage", s.hasInV, s.inV);
+        readFloat(data, "output.voltage", s.hasOutV, s.outV);
+    }
+    const String status = usb_ups.getUPSStatusString();
+    strncpy(s.status, status.c_str(), sizeof(s.status) - 1);
+    s.status[sizeof(s.status) - 1] = '\0';
+}
+
+static void logUpsEvents(const UpsStatusSample& s, uint32_t now) {
+    const uint8_t events = ups_event_log.update(s.status, now);
+    char line[160];
+    if (events & UpsEventLog::ON_BATTERY) {
+        UpsEventLog::formatOnBattery(s, line, sizeof(line));
+        AppLogger::log("WARN", "%s", line);
+    }
+    if (events & UpsEventLog::LOW_BATTERY) {
+        UpsEventLog::formatLowBattery(s, line, sizeof(line));
+        AppLogger::log("WARN", "%s", line);
+    }
+    if (events & UpsEventLog::POWER_RESTORED) {
+        UpsEventLog::formatPowerRestored(s, ups_event_log.outageStartSeen(),
+                                         ups_event_log.outageMs(now), line, sizeof(line));
+        AppLogger::log("WARN", "%s", line);
+    }
+}
+
+static void logUpsStatusLine(const UpsStatusSample& s, uint32_t now) {
+    if (!ups_status_line.due(s, now)) return;
+    char line[160];
+    UpsStatusLine::format(s, line, sizeof(line));
+    AppLogger::log("INFO", "%s", line);
+    ups_status_line.written(s, now);
+}
+
+// [DIAG] Stack free and [DIAG] Heap only on a new minimum, plus a reminder (US-165)
+static StackLogPolicy stack_log_policy;
+static HeapLogPolicy heap_log_policy;
+static HourlyThrottle stack_snapshot_warning;
+
+static void logStackAndHeap(uint32_t now) {
+    TaskStackReading r[TASK_STACKS_COUNT];
+    if (!TaskStackProbe::read(r)) {
+        if (stack_snapshot_warning.take(now)) TaskStackProbe::logSnapshotFailed("60 s");
+    } else if (stack_log_policy.due(r, now)) {
+        // Every watched task in one line (US-152)
+        TaskStackProbe::logReadings("60 s", r);
+        stack_log_policy.written(r, now);
+    }
+    const uint32_t min_free = esp_get_minimum_free_heap_size();
+    if (heap_log_policy.due(min_free, now)) {
+        AppLogger::log("INFO", "[DIAG] Heap: free %u, min free %u, largest block %u bytes",
+                       (unsigned)esp_get_free_heap_size(), (unsigned)min_free,
+                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        heap_log_policy.written(min_free, now);
+    }
+}
+
+static void checkUpsLog(uint32_t now) {
+    // No line without current data; the first reading comes back when they return
+    if (!usb_ups.isConnected() || usb_ups.isWaitingFirstData() || usb_ups.isDataStale()) {
+        ups_status_line.reset();
+        ups_event_log.reset();
+        return;
+    }
+    UpsStatusSample s;
+    readUpsSample(s);
+    logUpsEvents(s, now);
+    logUpsStatusLine(s, now);
 }
 
 Preferences boot_prefs;
@@ -146,20 +248,35 @@ LedState computeSystemState(bool wifiConnected, bool upsConnected) {
 void setup() {
     // Prima di tutto: protegge il panic handler se manca la partizione coredump
     CrashDiag::begin();
+    // US-156: failed allocations counted from here on, the previous boot handed over
+    MemDiag::begin();
 
     // Log queue before the first line: the boot log reaches the remote outputs once the
-    // network is up (US-116). The task starts later, when the outputs are configured
-    if (log_dispatcher.init()) AppLogger::setForwarder(&LogDispatcher::forward, &log_dispatcher);
+    // network is up (US-116). The task starts later, when the outputs are configured.
+    // Only with syslog on: off (the default) there is no queue and no task, about 14 KB
+    // of heap; the Web UI creates them when it turns syslog on (US-151)
+    const SyslogSettings boot_syslog = log_settings_store.loadSyslog();
+    if (boot_syslog.enabled) log_dispatcher.open();
 
     // Inizializzazione della porta seriale per il debug diagnostico
     Serial.begin(MONITOR_BAUD_RATE);
     delay(1000); // Piccolo delay per stabilizzare la connessione seriale
     AppLogger::log("INFO", "\n--- ESP32 NUT Server Initialized ---");
     CrashDiag::logBootInfo();
+    MemDiag::logBootInfo();
     restart_policy = RestartPolicy(CrashDiag::consecutiveRestarts());
+    chip_temperature.begin();
 
-    // Inizializzazione del LED diagnostico (pin dal profilo della scheda, US-090)
-    diagnostic_led.begin(board().led.pin, board().led.power_pin);
+    // W5500 wired by the user (US-126): off on every board until enabled in the Network page.
+    // Loaded before the LED, which is not started when the W5500 uses one of its pins (US-171)
+    EthSpiSettings eth_spi = eth_spi_store.load(board());
+    const int8_t led_taken = ethSpiLedConflict(board(), eth_spi);
+    if (led_taken >= 0) {
+        AppLogger::log("INFO", "[MAIN] Status LED not started: GPIO %d is used by the W5500", (int)led_taken);
+    }
+    // Status LED, pins from the profile in use (US-090)
+    const BoardConfig led_board = boardWithEthSpi(board(), eth_spi);
+    diagnostic_led.begin(led_board.led.pin, led_board.led.power_pin);
     BoardSettings board_settings = board_settings_store.load(board());
     diagnostic_led.setBrightness(ledBrightness(board_settings.led_level));
     diagnostic_led.setUserEnabled(board_settings.led_on);
@@ -169,8 +286,8 @@ void setup() {
     }
     // Hostname of the Network page, "" for the default of the link (US-113)
     String saved_hostname = hostname_store.load();
-    // W5500 wired by the user (US-126): off on every board until enabled in the Network page
-    EthSpiSettings eth_spi = eth_spi_store.load(board());
+    // Static IP of the Network page, off (DHCP) until saved (US-162)
+    const StaticIpConfig static_ip = static_ip_store.load();
     // Link to use with the W5500 on (US-127): AUTO until the user picks one
     const NetworkMode net_mode = eth_spi_store.loadMode();
 
@@ -193,11 +310,14 @@ void setup() {
     // Inizializzazione di ConfigManager
     bool config_ok = config_mgr.begin() && config_mgr.isValid();
     // Which link to start, from the board capabilities (US-090, ADR 0010 §3), the W5500
-    // enabled by the user (US-126) and the link mode of the Network page (US-127)
+    // enabled by the user (US-126), the link mode of the Network page (US-127) and the
+    // static IP of the station (US-162) and of Ethernet (US-163)
     const NetBootInput net_input = { board().has_wifi, board().has_ethernet, eth_spi.enabled, config_ok,
                                      config_ok && config_mgr.getWifiConfig().ssid.length() > 0,
-                                     manual_ap_triggered, net_mode };
+                                     manual_ap_triggered, net_mode, static_ip.enabled };
     NetBootPlan net_plan = planNetwork(net_input);
+    // Before the probe: the Ethernet link is created there (US-163)
+    network_mgr.setStaticIp(static_ip, net_plan.static_ip);
     if (eth_spi.enabled && board().has_wifi) {
         AppLogger::log("INFO", "[MAIN] W5500 enabled, link mode %s", networkModeName(net_mode));
     }
@@ -232,8 +352,10 @@ void setup() {
         config_ok = config_mgr.save() && config_mgr.begin() && config_mgr.isValid();
     }
     web_server.setNetwork(&network_mgr);
+    web_server.setChipTemperature(&chip_temperature.reading());
     web_server.setBoardSettings(&board_settings_store, board_settings);
     web_server.setHostnameStore(&hostname_store, saved_hostname);
+    web_server.setStaticIpStore(&static_ip_store, static_ip, net_plan.static_ip);
     web_server.setEthSpi(&eth_spi_store, eth_spi, net_mode);
     web_server.setStatusLed(&diagnostic_led);
     web_server.setAutoShutdown(&auto_shutdown);
@@ -241,7 +363,9 @@ void setup() {
     if (!nut_overrides.empty()) {
         AppLogger::log("INFO", "[NUT] %u custom variables loaded", (unsigned)nut_overrides.size());
     }
-    web_server.setNutOverrides(&nut_override_store, &nut_overrides);
+    nut_ignorelb = nut_override_store.loadIgnoreLb();
+    if (nut_ignorelb) AppLogger::log("INFO", "[NUT] ignorelb is on");
+    web_server.setNutOverrides(&nut_override_store, &nut_overrides, &nut_ignorelb);
     // US-124: the NUT Server page applies UPS name and credentials at once
     web_server.setNutServer(&nut_server);
 
@@ -285,12 +409,12 @@ void setup() {
 
     syslog_output.begin(&network_mgr);
     syslog_output.setClock(&ntp_clock);
-    syslog_output.configure(log_settings_store.loadSyslog());
+    syslog_output.configure(boot_syslog);
     log_dispatcher.addOutput(&syslog_output);
-    log_dispatcher.start();
-    web_server.setRemoteLog(&log_settings_store, &syslog_output);
-    update_service.begin(&network_mgr);
-    web_server.setUpdateService(&update_service);
+    if (boot_syslog.enabled) log_dispatcher.start();
+    web_server.setRemoteLog(&log_settings_store, &syslog_output, &log_dispatcher);
+    update_settings.begin();
+    web_server.setUpdateSettings(&update_settings);
     web_server.setTime(&time_settings_store, &ntp_clock);
 
     // Inizializzazione della libreria USBHostUPS (sempre attiva)
@@ -309,13 +433,18 @@ void setup() {
     }
 
     usb_ups.setPeripheralMap(board().usb.ports[board_settings.usb_port].peripheral_map);
-    usb_ups.setQxSettings(board_settings.qx_protocol, board_settings.qx_novendor); // US-138
+    usb_ups.setQxSettings(board_settings.qx_protocol, board_settings.qx_novendor,
+                          board_settings.qx_one_pack); // US-138, US-153
     {
         // US-146: the custom nominal powers give the ups.realpower estimate
         float real_w = 0.0f, apparent_va = 0.0f;
         NutOverrides::powerNominals(nut_overrides, real_w, apparent_va);
         usb_ups.setCustomPowerNominals(real_w, apparent_va);
     }
+    // US-153: the battery values of the custom variables for the Q* driver
+    usb_ups.setCustomBattery(NutOverrides::batteryOverrides(nut_overrides));
+    // US-158: ignorelb and the custom values it compares, before the first connection
+    usb_ups.setLowBatteryRule(NutOverrides::lowBatteryRule(nut_overrides, nut_ignorelb));
     usb_ups.setAutomaticRestartCount(CrashDiag::consecutiveRestarts()); // US-121
     if (!usb_ups.begin()) {
         AppLogger::log("ERROR", "[MAIN] ERROR: USBHostUPS initialization failed!");
@@ -336,6 +465,7 @@ void setup() {
             AppLogger::log(level, "%s", msg);
         });
         nut_server.setOverrides(&nut_overrides);
+        nut_server.setIgnoreLb(&nut_ignorelb); // US-158
         if (!nut_server.begin(nut_server_config, &usb_ups)) {
             AppLogger::log("ERROR", "[MAIN] ERROR: NUTServer initialization failed!");
         } else {
@@ -348,12 +478,14 @@ void loop() {
     uint32_t now = millis();
 
     esp_task_wdt_reset();
+    chip_temperature.update(now);
 
     // Check timer per azzeramento flag manual_ap
     closeManualApWindow(now);
 
     web_server.loop();
     network_mgr.loop();
+    MemDiag::loop(now);
     ntp_clock.poll(now);
 
     // Before the early return for an invalid config (the timer is disabled there anyway)
@@ -453,38 +585,17 @@ void loop() {
 
     nut_server.loop();
 
-    static uint32_t last_print = 0;
-    if (now - last_print >= 5000) {
-        last_print = now;
-        // Molti Back-UPS non hanno output.voltage (issue 60: "Voltage = 0.0 V"): si
-        // ripiega su input.voltage, indicando quale delle due
-        const char* volt_key = usb_ups.getUPSData()->hasKey("output.voltage") ? "output.voltage" : "input.voltage";
-        // Senza né output.voltage né input.voltage si scrive "--", non un 0.0 V
-        // inventato (US-109, issue 100)
-        if (!usb_ups.getUPSData()->hasKey(volt_key)) {
-            AppLogger::log("INFO", "[DIAG] UPS Info: Battery = %d%% | Status = %s | Voltage = --",
-                          (int)usb_ups.getUPSData()->getFloat("battery.charge"),
-                          usb_ups.getUPSStatusString().c_str());
-        } else {
-            AppLogger::log("INFO", "[DIAG] UPS Info: Battery = %d%% | Status = %s | %s = %.1f V",
-                          (int)usb_ups.getUPSData()->getFloat("battery.charge"),
-                          usb_ups.getUPSStatusString().c_str(),
-                          volt_key[0] == 'o' ? "Output" : "Input",
-                          usb_ups.getUPSData()->getFloat(volt_key));
-        }
+    static uint32_t last_status_check = 0;
+    if (now - last_status_check >= UPS_STATUS_CHECK_MS) {
+        last_status_check = now;
+        checkUpsLog(now);
     }
 
-    // Monitoraggio diagnostico stack (ogni 60 secondi)
+    // Stack and heap checked every 60 s, logged only on a new minimum or once an hour (US-165)
     static uint32_t last_stack_log = 0;
     if (now - last_stack_log >= 60000) {
         last_stack_log = now;
-        UBaseType_t hwm = uxTaskGetStackHighWaterMark(NULL);
-        AppLogger::log("INFO", "[DIAG] Loop Task Stack High Water Mark: %u bytes", (uint32_t)hwm);
-        AppLogger::log("INFO", "[DIAG] UPS Poll Task Stack High Water Mark: %u bytes",
-                       (unsigned)usb_ups.getPollTaskStackHighWater());
-        AppLogger::log("INFO", "[DIAG] Heap: free %u, min free %u, largest block %u bytes",
-                       (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
-                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        logStackAndHeap(now);
     }
 
     // Aggiornamento stato LED diagnostico

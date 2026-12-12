@@ -8,7 +8,8 @@
 
 AppNetworkManager::AppNetworkManager()
     : m_sta(nullptr), m_ap(nullptr), m_eth(nullptr), m_ethCfg(), m_hasEthCfg(false), m_hasWifi(false),
-      m_ethProbe(EthProbeOutcome::WAITING), m_autoSwitch(false), m_ethStandby(false), m_linkChanges(0) {}
+      m_ethProbe(EthProbeOutcome::WAITING), m_autoSwitch(false), m_ethStandby(false), m_linkChanges(0),
+      m_staticIp(), m_useStaticIp(false) {}
 
 AppNetworkManager::~AppNetworkManager() {
     m_selector.activate(nullptr);
@@ -27,13 +28,21 @@ String AppNetworkManager::ethHostnameSeed(bool has_wifi) const {
 }
 
 EthLink* AppNetworkManager::newEthLink(const EthConfig& cfg, bool has_wifi) const {
-    EthLink* eth = new EthLink(cfg, ethHostnameSeed(has_wifi));
+    EthLink* eth = new EthLink(cfg, ethHostnameSeed(has_wifi), staticIpFor(BootLink::ETHERNET));
     // Issue #64: on a board with Wi-Fi the W5500 takes the station MAC, so the router sees
     // one device on both links and gives it the same address (a DHCP reservation works).
-    // Safe only because the two never hold an address together (setDhcp, switchLink)
+    // Safe only because the two never hold an address together (setActive, switchLink)
     uint8_t mac[6];
     if (has_wifi && esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) eth->setMac(mac);
     return eth;
+}
+
+WifiStaLink* AppNetworkManager::newStaLink() const {
+    return new WifiStaLink(m_ssid, m_password, m_savedHostname, staticIpFor(BootLink::WIFI_STATION));
+}
+
+StaticIpConfig AppNetworkManager::staticIpFor(BootLink link) const {
+    return linkUsesStaticIp(m_useStaticIp, link) ? m_staticIp : StaticIpConfig();
 }
 
 void AppNetworkManager::begin(const BoardConfig& board, const NetBootPlan& plan, const String& ssid,
@@ -45,7 +54,7 @@ void AppNetworkManager::begin(const BoardConfig& board, const NetBootPlan& plan,
     m_password = password;
     switch (plan.link) {
     case BootLink::WIFI_STATION:
-        if (!m_sta) m_sta = new WifiStaLink(ssid, password, saved_hostname);
+        if (!m_sta) m_sta = newStaLink();
         // A W5500 in standby (AUTO mode) is outside the selector and keeps running
         m_selector.activate(m_sta, m_ethStandby);
         break;
@@ -93,7 +102,8 @@ EthProbeOutcome AppNetworkManager::probeEthernet(const String& saved_hostname, v
     if (!m_eth) m_eth = newEthLink(m_hasEthCfg ? m_ethCfg : EthConfig(), m_hasWifi);
     m_selector.activate(m_eth);
     EthBootProbe probe;
-    probe.begin(millis(), m_eth->started());
+    // With the static IP the link is enough: no DHCP address to wait for (US-163)
+    probe.begin(millis(), m_eth->started(), m_eth->usesStaticIp());
     EthProbeOutcome outcome = probe.step(millis(), m_eth->linkUp(), m_eth->hasIP());
     while (outcome == EthProbeOutcome::WAITING) {
         m_selector.loop(millis());
@@ -114,7 +124,7 @@ EthProbeOutcome AppNetworkManager::probeEthernet(const String& saved_hostname, v
 void AppNetworkManager::leaveEthernet(bool standby) {
     if (standby && m_eth && m_eth->started() && m_selector.active() == m_eth) {
         // Issue #64: no address on the standby W5500 while the station runs (same MAC)
-        m_eth->setDhcp(false);
+        m_eth->setActive(false);
         m_selector.activate(nullptr, true);
         m_ethStandby = true;
         AppLogger::log("INFO", "[NETWORK] W5500 kept on standby: back to Ethernet when the cable is connected");
@@ -130,8 +140,8 @@ void AppNetworkManager::switchLink(AutoAction action) {
     const uint32_t now = millis();
     if (action == AutoAction::TO_WIFI) {
         AppLogger::log("WARN", "[NETWORK] Ethernet lost: switching to Wi-Fi");
-        m_eth->setDhcp(false);
-        if (!m_sta) m_sta = new WifiStaLink(m_ssid, m_password, m_savedHostname);
+        m_eth->setActive(false);
+        if (!m_sta) m_sta = newStaLink();
         m_selector.activate(m_sta, true);
         m_ethStandby = true;
         m_autoSwitcher.switched(now, AutoLink::WIFI);
@@ -145,7 +155,7 @@ void AppNetworkManager::switchLink(AutoAction action) {
         // Stops the station (radio off) first; the W5500 is already running, its begin()
         // does nothing. Only then its DHCP asks for the address
         m_selector.activate(m_eth);
-        m_eth->setDhcp(true);
+        m_eth->setActive(true);
         m_ethStandby = false;
         m_autoSwitcher.switched(now, AutoLink::ETHERNET);
     } else {

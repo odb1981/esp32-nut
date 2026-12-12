@@ -1,12 +1,15 @@
 #include "network/wifi_links.h"
+#include "network/netif_static_ip.h"
 #include "core/app_logger.h"
 #include "NetHostname.h"
 #include <esp_mac.h>
 
-WifiStaLink::WifiStaLink(const String& ssid, const String& password, const String& saved_hostname)
+WifiStaLink::WifiStaLink(const String& ssid, const String& password, const String& saved_hostname,
+                         const StaticIpConfig& static_ip)
     : m_ssid(ssid),
       m_password(password),
       m_savedHostname(saved_hostname),
+      m_static(static_ip),
       m_lastStatus(WL_IDLE_STATUS),
       m_lastConnectionAttempt(0),
       m_lastDisconnectTime(0) {}
@@ -17,6 +20,13 @@ void WifiStaLink::begin() {
     AppLogger::log("INFO", "[NETWORK] Initializing Wi-Fi...");
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true); // Consente all'ESP32 di gestire le riconnessioni a basso livello
+
+    // WIFI_FAST_SCAN (the default) stops at the first AP matching the SSID.
+    // With multiple APs on the same SSID (e.g. channels 5 and 13), the device locks
+    // onto whichever channel is scanned first and ignores a stronger AP nearby.
+    // ALL_CHANNEL_SCAN + sort by signal picks the best AP on every connection attempt.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
 
     // US-113: on the STA netif, after WiFi.mode() (which writes the core default name) and
     // before WiFi.begin(), so the first DHCP request carries it. WiFi.STA.setHostname()
@@ -32,6 +42,8 @@ void WifiStaLink::begin() {
     } else {
         AppLogger::log("WARN", "[NETWORK] Could not set the Wi-Fi hostname %s", m_hostname.c_str());
     }
+    // Static address on the STA netif before WiFi.begin(); DHCP if the core refuses it (US-162)
+    if (m_static.enabled) m_static.enabled = applyStaticIp(WiFi.STA, m_static, WiFi.STA.begin());
 
     AppLogger::log("INFO", "[NETWORK] Connecting to SSID: %s...\n", m_ssid.c_str());
     WiFi.begin(m_ssid.c_str(), m_password.c_str());
@@ -112,7 +124,7 @@ void WifiStaLink::linkInfo(NetLinkInfo& out) const {
     out.state = NetLinkState::CONNECTED;
     out.ip = WiFi.localIP().toString();
     out.gateway = WiFi.gatewayIP().toString();
-    out.dhcp = true; // no static address on the station
+    out.dhcp = !m_static.enabled; // static IP of the Network page (US-162)
     out.ssid = WiFi.SSID();
     out.rssi = WiFi.RSSI();
     out.has_rssi = true;

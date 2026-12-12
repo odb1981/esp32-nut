@@ -4,18 +4,19 @@
 
 *🇮🇹 [Leggi in Italiano](README.it.md)*
 
-> [!WARNING]
-> **Upgrading from v1.5.x or earlier? Install v1.6.x or later with the [web installer](https://maverick1982.github.io/esp32-nut/), not with an OTA update.**
->
-> v1.6 adds a new flash partition (`coredump`) that keeps crash details for diagnostics. An OTA update cannot change the partition table: the board would work, but without that partition.
->
-> When the installer asks **"Do you want to erase the device before installing?"**, leave **"Erase device" unchecked** and press **Next**: your Wi-Fi and NUT settings are preserved. Check it only if you want a clean install (the board then restarts in configuration mode as the `NUT_ESP32_Config` access point).
->
-> After this one-time install, later updates can be installed via OTA again.
-
 An open-source firmware for ESP32-S3 (Wi-Fi, or Ethernet with a W5500 module) and ESP32-P4 (Ethernet) boards that acts as a standalone **Network UPS Tools (NUT) Server bridge**. It connects to a USB UPS (Eaton, APC, CyberPower, Powercom and more) via USB Host and exposes its data to your local network using the standard NUT protocol (port 3493) and a built-in Web Interface.
 
 This allows you to easily integrate your USB-only UPS into Home Assistant, TrueNAS, Synology, or any other NUT-compatible client without needing a dedicated Raspberry Pi or PC running 24/7.
+
+**Contents**
+
+- [Features](#-features)
+- [Supported UPS Devices](#-supported-ups-devices)
+- [Screenshots](#-screenshots)
+- [Hardware Requirements & Wiring](#-hardware-requirements--wiring)
+- [Getting Started](#-getting-started): [Flashing](#1-flashing-the-firmware) · [First Boot](#2-first-boot--configuration) · [Web UI Login](#3--web-ui-login) · [Usage](#4-usage) · [More Settings](#5-more-settings)
+- [Support the Project](#-support-the-project)
+- [License](#-license)
 
 ## 🌟 Features
 
@@ -71,7 +72,7 @@ The firmware uses the official Network UPS Tools (NUT) HID mappings and supports
 - CyberPower UT650EG, UT850EG
 - CyberPower CP 1350C / CP1350AVRLCD
 - CyberPower CP1500AVRLCDa
-- CyberPower CP1500EPFCLCD, CP1600EPFCLCD
+- CyberPower CP900EPFCLCD, CP1500EPFCLCD, CP1600EPFCLCD
 - CyberPower CP2000EIPFCRM2U
 - CyberPower CP1500PFCLCDa
 - CyberPower CP1500PFCRM2U
@@ -142,14 +143,17 @@ Some UPS units show up on USB as HID devices but send their data with a protocol
 - Legrand KEOR SP 600 VA (Protocol `mustek`)
 - Cleanline Evolution 1000 (Protocol `mustek`)
 - Powerwalker VI 600 SW (Protocol `mustek`)
+- APC SRV2KI-E (Protocol `voltronic`, USB serial bridge XR21V1410)
 </details>
 
-- **Supported**: UPS units that NUT handles with the `krauler`, `fabula`, `hunnox` or `cypress` USB subdriver: units with USB ID `0001:0000` (for example Krauler, Fideltronik/MEC LUPUS, Hunnox and other units whose USB product name is `MEC0003`) and units with the Cypress USB bridge (for example the Voltronic Power units with USB ID `0665:5161`, sold as Legrand KEOR SP, IPPON and other brands, Phoenixtec Innova, Unitek Alpha 1200Sx). Protocols: `megatec`, `megatec/old`, `mustek`, `zinto`, `hunnox`, `innovatae` and `q1`.
+- **Supported**: UPS units that NUT handles with the `krauler`, `fabula`, `hunnox` or `cypress` USB subdriver: units with USB ID `0001:0000` (for example Krauler, Fideltronik/MEC LUPUS, Hunnox and other units whose USB product name is `MEC0003`) and units with the Cypress USB bridge (for example the Voltronic Power units with USB ID `0665:5161`, sold as Legrand KEOR SP, IPPON and other brands, Phoenixtec Innova, Unitek Alpha 1200Sx). Protocols: `voltronic`, `voltronic-qs-hex`, `megatec`, `megatec/old`, `mustek`, `zinto`, `hunnox`, `innovatae` and `q1`.
+- **USB serial**: Q\* UPS units whose USB port is a CDC-ACM device or an XR21V1410 bridge (`04e2:1410`, for example the APC SRV2KI-E) run the same protocols over a serial line, as NUT's `nutdrv_qx` on a serial port (2400 baud, 8N1). The System Log shows the line settings, and the USB Diagnostics export has a `serial` section next to the `qx` one ([ADR 0014](docs/adr/0014-usb-serial-transport.md)).
+- **`voltronic`**: the `ups.conf` options of NUT's voltronic subdriver (capability settings such as `bypass_alarm`, `reset_to_default`, the bypass limits) are not offered yet: the board behaves as NUT does without them.
 - **Settings**: if your UPS needs `protocol` or `novendor` in NUT's `ups.conf`, set them in **Board Settings** > **Q\* UPS driver** (see [More Settings](#5-more-settings)). `langid_fix` is applied by itself when the UPS needs it.
 - **Not supported yet**: Q\* UPS units with other USB adapters (`phoenix`, `ippon`, `sgs`, … in NUT, for example Mustek Powermust `06da:0003` and GE EP series). The board recognizes them and the Web UI says they are not supported yet.
 
 > [!NOTE]
-> UPS units with a USB-to-serial adapter (USB CDC, CH340, …) or a proprietary protocol are not supported.
+> UPS units with another USB-to-serial adapter (CH340, CP210x, FTDI, …) or a proprietary protocol are not supported yet. A USB serial device the board recognizes but cannot start a protocol on is shown as not supported yet, with the reason in the System Log ([ADR 0014](docs/adr/0014-usb-serial-transport.md)).
 
 ## 📸 Screenshots
 
@@ -194,8 +198,8 @@ The UPS needs host VBUS as well as D+, D- and GND. **Hardware tested:** a USB-C 
 ### ESP32-P4 (Ethernet)
 
 An ESP32-P4 board with a wired Ethernet port can take the place of the ESP32-S3:
-- **Supported boards**: Waveshare ESP32-P4-ETH (also the PoE version), Waveshare ESP32-P4-WIFI6-POE-ETH (tested, [#108](https://github.com/maverick1982/esp32-nut/issues/108); its ESP32-C6 Wi-Fi chip is not used, the board runs on Ethernet) and boards that follow the Espressif reference design (IP101 PHY). A board wired differently needs its own profile: open an issue.
-- **UPS**: on the USB 2.0 High-Speed port (the 4-pin header J3 on the Waveshare ESP32-P4-ETH). On that board, the USB-C port is not a host port: an OTG adapter on it never sees the UPS. Use a JST 1.25 mm 4-pin to USB-A socket cable on J3, with all four wires: the UPS needs the 5V line to detect the host, and it does not show up with only GND, D- and D+ connected. ([#140](https://github.com/maverick1982/esp32-nut/discussions/140))
+- **Supported boards**: Waveshare ESP32-P4-ETH (also the PoE version), Waveshare ESP32-P4-WIFI6-POE-ETH (tested, [#108](https://github.com/maverick1982/esp32-nut/issues/108); its ESP32-C6 Wi-Fi chip is not used, the board runs on Ethernet), Waveshare ESP32-P4-NANO (tested by [Z3r0Auth](https://github.com/Z3r0Auth) on a v3 board, [#119](https://github.com/maverick1982/esp32-nut/issues/119); same Ethernet wiring, its ESP32-C6 is not used either) and boards that follow the Espressif reference design (IP101 PHY). A board wired differently needs its own profile: open an issue.
+- **UPS**: on the USB 2.0 High-Speed port (the 4-pin header J3 on the Waveshare ESP32-P4-ETH). On that board, the USB-C port is not a host port: an OTG adapter on it never sees the UPS. Use a JST 1.25 mm 4-pin to USB-A socket cable on J3, with all four wires: the UPS needs the 5V line to detect the host, and it does not show up with only GND, D- and D+ connected. On the Waveshare ESP32-P4-NANO the High-Speed port is the USB-A socket: plug the UPS cable straight in, no adapter needed. ([#140](https://github.com/maverick1982/esp32-nut/discussions/140))
 - **Network**: cable only. The address comes from DHCP and the host name is `esp32-nut-xxxxxx` (last 3 bytes of the MAC address). There is no Wi-Fi and no access point.
 - **Two images, one per chip revision**:
 
@@ -213,8 +217,9 @@ Thanks to [rtadams89](https://github.com/rtadams89) for the ESP32-P4 and Etherne
 An ESP32-S3 can use wired Ethernet through a W5500 SPI module: an external module wired to the DevKit, or a board with a built-in W5500. There is no common pinout among these boards, so you always enter the pins yourself in the **Network** tab ([#64](https://github.com/maverick1982/esp32-nut/issues/64)).
 
 - **Wires**: SCK, MOSI, MISO and CS are required; INT and RST are optional. Power the module from 3.3 V and connect GND. Without INT the board reads the chip at regular intervals; without RST there is no hardware reset of the module.
-- **Pins that cannot be used** (the page refuses them): GPIO 19-20 (USB port of the UPS), 22-25 (not present on the ESP32-S3), 26-37 (flash and PSRAM), 43-44 (serial console), the status LED pins (48 and 38 on the DevKit) and the same GPIO in two fields.
+- **Pins that cannot be used** (the page refuses them): GPIO 19-20 (USB port of the UPS), 22-25 (not present on the ESP32-S3), 26-37 (flash and PSRAM), 43-44 (serial console) and the same GPIO in two fields.
 - **Strapping pins** (GPIO 0, 3, 45, 46) are allowed with a warning: the board may not start if the module pulls one of them high or low at power-on.
+- **Status LED pins** (48 and 38 on the DevKit) are allowed with a warning, for boards with the W5500 on one of them, such as the LilyGO T-ETH-Elite. While the W5500 is on and uses one of these pins, the board does not start the status LED and **Board Settings** shows no **Status LED** section. With the W5500 off the LED works again, with its saved settings.
 - **Turning it on**: in the **Network** tab, section **Ethernet module (W5500)**, turn on **Use a W5500 module**, enter the GPIOs and save. The board restarts. The example values in grey (SCK 12, MOSI 11, MISO 13, CS 10, INT 9, RST 14) are six adjacent pins on the DevKitC-1 header, none of them a strapping pin.
 - **Link to use**: with the module on, the W5500 section offers three choices. Only one link is active at a time, and the board has the same hostname on both (the one of the **Network** tab, or the default `esp32-nut-xxxxxx`).
   - **Automatic** (the default): Ethernet when the cable has a link and gets an address by DHCP, otherwise Wi-Fi. If the cable is unplugged while the board runs, it switches to Wi-Fi within 30 s, and goes back to Ethernet when the cable is connected again; each switch leaves a line in the **System Log**. If the cable has a link but the router gives it no address, the board stays on Wi-Fi and tries the cable again once it is replugged, or after 5 minutes. The switch needs a configured Wi-Fi network: it never goes to or from the access point.
@@ -232,6 +237,7 @@ An ESP32-S3 can use wired Ethernet through a W5500 SPI module: an external modul
 | External module on an ESP32-S3 DevKit (Mickel4711) | 12 | 11 | 13 | 10 | 9 | 3 | `USB` port of the DevKit | [#94](https://github.com/maverick1982/esp32-nut/issues/94), tested ([#64](https://github.com/maverick1982/esp32-nut/issues/64)) |
 | Waveshare ESP32-S3-ETH / ESP32-S3-POE-ETH | 13 | 11 | 12 | 14 | 10 | 9 | USB-C, not documented as a host port: an OTG adapter may be needed | [Waveshare wiki](https://www.waveshare.com/wiki/ESP32-S3-ETH), tested with the PoE module ([#64](https://github.com/maverick1982/esp32-nut/issues/64)) |
 | LilyGO T-ETH-Lite S3 | 10 | 12 | 11 | 9 | 13 | 14 | Not known | [`utilities.h`](https://github.com/Xinyuan-LilyGO/LilyGO-T-ETH-Series) (the wiki gives different values) |
+| LilyGO T-ETH-Elite (ESP32-S3) | 48 | 21 | 47 | 45 | 14 | - | USB-C; with PoE power set the **OTG SW** switch to ON so the port supplies 5 V | [`utilities.h`](https://github.com/Xinyuan-LilyGO/LilyGO-T-ETH-Series) (`LILYGO_T_ETH_ELITE_ESP32S3`); the status LED stays off (GPIO 48), and so does the board's green LED (GPIO 38); reported in [#200](https://github.com/maverick1982/esp32-nut/issues/200) |
 
 ### 3D Printed Case (Optional)
 
@@ -255,6 +261,8 @@ You can install the firmware directly from your browser without downloading any 
 
 The installer has a button for generic ESP32-S3 boards, one for the Arduino Nano ESP32 and two for ESP32-P4 boards, one per chip revision (see [ESP32-P4 (Ethernet)](#esp32-p4-ethernet)). For the Nano, connect **B1 to GND** during reset before selecting its serial port.
 
+When the installer asks **"Do you want to erase the device before installing?"**, leave **"Erase device" unchecked** and press **Next** to keep your Wi-Fi and NUT settings. Check it only for a clean install: the board then starts as on its first boot (see [First Boot & Configuration](#2-first-boot--configuration)).
+
 If the installer finds the board but stops with "Failed to initialize", the board did not enter download mode by itself. Hold the **BOOT** button while you click **Install** (or while you plug in the USB cable) and release it once the installer connects. If it still fails, write the release package with esptool (see **Release packages** below).
 
 **Option B: Manual Build via PlatformIO**
@@ -264,6 +272,14 @@ If the installer finds the board but stops with "Failed to initialize", the boar
 4. Click **Build** and then **Upload**.
 
 The PlatformIO environments are `esp32-s3-standard`, `arduino-nano-esp32`, `esp32-p4-eth` (ESP32-P4 v3.1 or later) and `esp32-p4-eth-v1` (ESP32-P4 before v3). For the Nano, enter ROM download mode (B1 to GND during reset) and upload the complete image; a regular Arduino DFU upload is not supported by this firmware.
+
+**Native unit tests**
+The unit tests run on the PC with `pio test -e native` and use the C++ compiler found in `PATH`:
+- **Linux**: GCC (for example `build-essential` on Debian and Ubuntu).
+- **macOS**: Apple Clang (`xcode-select --install`).
+- **Windows**: the GCC of [MSYS2](https://www.msys2.org/), UCRT64 environment. Install MSYS2, run `pacman -S mingw-w64-ucrt-x86_64-gcc` in the *MSYS2 UCRT64* shell and add `C:\msys64\ucrt64\bin` to `PATH`.
+
+Several tests compare the driver tables with the NUT sources, in `nut_repo/` at the commit on the first line of `nut_repo.commit`. When `nut_repo/` is missing, the first `pio test -e native` downloads that commit (`git` must be in `PATH`); an existing `nut_repo/` is never modified. Without network access, clone it by hand: `git clone https://github.com/networkupstools/nut nut_repo`, then `git -C nut_repo checkout <commit>`.
 
 **Release packages**
 Every [release](https://github.com/maverick1982/esp32-nut/releases) has one zip per board: `esp32-nut-vX.Y.Z.zip` (ESP32-S3), `esp32-nut-vX.Y.Z-arduino-nano-esp32.zip` (Arduino Nano ESP32), `esp32-nut-vX.Y.Z-esp32-p4-eth.zip` (ESP32-P4 v3.1 or later) and `esp32-nut-vX.Y.Z-esp32-p4-eth-v1.zip` (ESP32-P4 before v3). Inside, `firmware.factory.bin` is the complete image to write at `0x0` (for example `esptool write-flash 0x0 firmware.factory.bin`, or `esptool.py write_flash 0x0 firmware.factory.bin` with esptool v4), and `README.txt` explains the other files. For an OTA update, upload the zip or its `firmware.bin`.
@@ -286,7 +302,7 @@ The Web UI is protected by a username and password.
 - **Rules**: username of 1-32 printable characters, password of 8-64 bytes (8-64 plain ASCII characters; accented letters and emoji take 2-4 bytes each). The password is stored as a salted PBKDF2-SHA256 hash, never in clear text.
 - **Everything requires login**: every page and API, firmware OTA update included.
 - **Session**: it ends after 30 minutes without requests (an open UI keeps polling, so it stays signed in while it is open) and at every reboot. Use the **Log out** button in the sidebar to sign out.
-- **Remember me**: tick it when you sign in and the session lasts 30 days, surviving reboots and firmware updates. At most 8 devices can be remembered: signing in on a 9th disconnects the oldest one.
+- **Remember me**: tick it when you sign in and the session lasts 30 days from your last visit, surviving reboots and firmware updates. At most 8 devices can be remembered: signing in on a 9th disconnects the oldest one.
 - **Log out of all devices**: the sidebar button closes every session, remembered ones included.
 - **Wrong passwords**: after 5 wrong passwords in a row, each further attempt has to wait 1 s, then 2, 4… up to 60 s. There is no permanent lockout, and NUT keeps running meanwhile.
 - **Shutdown commands**: load and shutdown commands (`load.off`, `shutdown.*`, …) can be run from the **UPS Commands** page after a confirmation, in Access Point mode too.
@@ -295,7 +311,7 @@ The Web UI is protected by a username and password.
 - **Access Point mode** (double reset within 3 seconds): the Web UI is open without login, as before. It gives full access: credentials, NUT settings, OTA, UPS commands and settings. Keep the Access Point window short.
 - ⚠️ **Plain HTTP**: the Web UI is served over HTTP, so passwords travel unencrypted on the network. Use it on a trusted LAN and don't reuse a password you use elsewhere.
 - **Change credentials**: open the **Web Login** tab (sidebar, after **Board Settings**), enter the current password and the new username/password. Saving signs out every other device; the current one stays signed in.
-- **Forgotten password**:
+- **Forgotten password** (the **Forgot your password?** link under the sign-in form shows the steps for your board, ESP32-P4 included, which has no access point):
   1. Double reset within 3 seconds: the board starts as access point `NUT_ESP32_Config` (password `12345678`).
   2. Connect to it, open the Web UI and go to the **Web Login** tab.
   3. Set the new credentials with **Reset credentials** (no current password needed). All sessions are closed.
@@ -305,6 +321,7 @@ The Web UI is protected by a username and password.
 ### 4. Usage
 - Once connected to your home network, the board gets an IP address from your DHCP server. The **Network** tab shows it; to always find the board at the same address, reserve one for its MAC address in the router.
 - **Web Dashboard**: Navigate to the board's IP address in your browser to see real-time UPS stats (Battery level, Voltage, Load, etc.).
+- **Chip temperature**: the sidebar shows the internal temperature of the ESP32-S3 or ESP32-P4 (**Chip**), not the ambient temperature, read every 30 seconds: green below 70 °C, amber from 70 °C, red from 85 °C. It is hidden while the board has no valid reading.
 - **NUT Client**: Configure your Home Assistant or NAS to connect to the board's IP on port `3493`.
 - **NUT credentials**: set them in the **NUT Server** tab, together with the UPS name. They apply at once, with no restart: connected NUT clients are disconnected and reconnect with the new settings. NUT clients need them to run commands and change settings (`upscmd`, `upsrw`, Home Assistant commands); reading the data works without them, as with NUT. They are optional: with no NUT credentials set, NUT clients can only read the data, and commands and setting changes are refused (`ERR ACCESS-DENIED`), as NUT does with no users in `upsd.users`. Username and password go together; leave Password empty to keep the current one, and use **Remove NUT credentials** to clear both.
 - **UPS name**: NUT clients address the UPS by the **UPS Name** of the NUT tab (default `ups`), not by its model, e.g. `upsc ups@192.168.1.50`.
@@ -315,7 +332,7 @@ The Web UI is protected by a username and password.
 - **Hostname** (**Network** tab): the name the board sends to your router, 1-32 letters, digits and hyphens. Empty means the default `esp32-nut-xxxxxx`. The board restarts to apply it.
 - **W5500 Ethernet module** (**Network** tab, ESP32-S3, off by default): the pins of a W5500 wired to the board and the link to use (Automatic, Ethernet, Wi-Fi), see [Ethernet with a W5500 module](#ethernet-with-a-w5500-module-esp32-s3). The board restarts to apply them.
 - **Automatic shutdown** (**Board Settings** tab, off by default): when the UPS is on battery and reports low battery (`OB LB`), the board sends `shutdown.default` once, even with no NUT client connected, and not again until the UPS is back on line. The threshold is `battery.charge.low` / `battery.runtime.low` of the UPS (**UPS Settings** tab). Whether the UPS turns back on when power returns depends on the model.
-- **Time** (**Board Settings** tab): NTP on by default (`pool.ntp.org`, UTC), with a time zone list with automatic daylight saving time. The time is only shown in the System Log and written in the syslog lines; without Internet access the board works as before.
+- **Time** (**Board Settings** tab): NTP on by default (`pool.ntp.org`, UTC), with a time zone list with automatic daylight saving time. The time is only shown in the System Log and written in the syslog lines; without Internet access the board works as before. The sidebar shows the board time (**Time**, next to **Uptime**): green with the network time and a time zone other than UTC, amber with **not synced** or while the zone is still UTC (what a full erase leaves, so the times in the logs and the syslog lines are in UTC without a hint); click it to open these settings.
 - **Status LED** (**Board Settings** tab, ESP32-S3): turn it off or choose its brightness.
 - **Q\* UPS driver** (**Board Settings** tab, only with a [Q\* UPS](#q-ups-units-megatecq1-nutdrv_qx) connected): the protocol the board detected, and the `protocol` and `novendor` options of NUT's `ups.conf`. Leave Protocol on **Automatic** unless NUT needs a specific one for your model: some protocols answer the same probe (`hunnox` is detected as `megatec`), as in NUT. Applied at once, with no restart.
 - **Custom variables** (**NUT Server** tab): up to 16 values that NUT clients see in place of the UPS ones, or as extra variables. `ups.status`, `ups.status.*`, `device.type` and `driver.parameter.*` cannot be set, and a writable variable with a custom value becomes read-only. When the UPS does not measure the real power, `ups.realpower.nominal` (W, the rating on the label) gives the board an estimate of `ups.realpower` from the load, shown in the Real Power card (marked "≈ Estimated", with the formula) and to NUT clients; without it `ups.power.nominal` (VA) gives load × VA × 0.6. The estimate is right only if the UPS reports the load as a percentage of the watts; if it reports it as a percentage of the VA, the estimate is too high.

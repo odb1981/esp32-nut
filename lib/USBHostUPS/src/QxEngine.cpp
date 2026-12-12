@@ -137,17 +137,35 @@ void QxEngine::reset(const QxSubdriver& sub, const QxOptions& options) {
     memset(_ctlValue, 0, sizeof(_ctlValue));
     _status = 0;
     _alarms = "";
+    _buzzmode = "";
+    _timedOut = false;
+    _claimPauseMs = 0;
+    _claimResumed = false;
+    memset(_subState, 0, sizeof(_subState));
     _dataChanged = false;
     _lastPollMs = 0;
     _retry = 0;
     _reestablished = false;
     _batt = Batt();
+    _battVoltageReportsOnePack = options.battVoltageReportsOnePack;
     _battVoltageReportsOnePackConsidered = false;
+    _custom = QxBatteryOverrides();
+    _battInfo = QxBatteryInfo();
     _walkMode = WalkMode::INIT;
     _walkRow = 0;
     _walkActive = false;
     _walkFull = false;
     _initStarted = false;
+}
+
+// Finite and > 0 (NaN and infinity fail both tests), else 0 = not set
+static double positiveOrZero(double v) { return (v > 0 && v <= DBL_MAX) ? v : 0; }
+
+void QxEngine::setCustomBattery(const QxBatteryOverrides& o) {
+    _custom.packs = positiveOrZero(o.packs);
+    _custom.voltNom = positiveOrZero(o.voltNom);
+    _custom.voltLow = positiveOrZero(o.voltLow);
+    _custom.voltHigh = positiveOrZero(o.voltHigh);
 }
 
 // --- dstate access ---------------------------------------------------------------------
@@ -203,15 +221,46 @@ void QxEngine::alarmSet(const char* text) {
     _alarms += text;
 }
 
+// buzzmode_set() of dstate.c:2268-2271: str_add_unique_token() of common/common.c:2667-2759
+// into buzzmode_buf[ST_MAX_VALUE_LEN]: each space separated token once, separated by a
+// space, a token that does not fit is dropped
+void QxEngine::buzzmodeSet(const char* token) {
+    static const size_t ST_MAX_VALUE_LEN = 256; // include/extstate.h:35
+    if (!token) return;
+    while (*token) {
+        const size_t len = strcspn(token, " ");
+        if (len > 0) {
+            // str_contains_token(): the token surrounded by spaces or the ends of the string
+            bool present = false;
+            const char* buf = _buzzmode.c_str();
+            for (const char* s = buf; *s && !present; s++) {
+                present = (s == buf || s[-1] == ' ') && strncmp(s, token, len) == 0 &&
+                          (s[len] == '\0' || s[len] == ' ');
+            }
+            const size_t tgtlen = _buzzmode.length();
+            if (!present && ST_MAX_VALUE_LEN >= tgtlen + (tgtlen > 0 ? 1 : 0) + len + 1) {
+                if (tgtlen > 0) _buzzmode += " ";
+                for (size_t i = 0; i < len; i++) _buzzmode += token[i];
+            }
+        }
+        token += len;
+        while (*token == ' ') token++;
+    }
+}
+
 // qx_process_answer(), nutdrv_qx.c:4869-4927 (errno is only used for debug messages there)
 int QxEngine::processAnswer(int row, size_t len) {
     const QxItem& it = item(row);
+    _timedOut = false;
 
-    // Query rejected by the UPS
+    // Query rejected by the UPS (errno = EINVAL)
     if (_sub->rejected && equalsIgnoreCase(_answer, _sub->rejected)) return -1;
 
-    // Short reply
-    if (it.answer_len && len < it.answer_len) return -1;
+    // Short reply: errno = ETIMEDOUT for a zero-length read, EINVAL otherwise
+    if (it.answer_len && len < it.answer_len) {
+        _timedOut = len == 0;
+        return -1;
+    }
 
     // Wrong leading character
     if (it.leading && _answer[0] != it.leading) return -1;
@@ -233,6 +282,7 @@ int QxEngine::processAnswer(int row, size_t len) {
 int QxEngine::process(int row, const char* command) {
     const QxItem& it = item(row);
     const char* src = command ? command : it.command;
+    _timedOut = false;
     // Upstream allocates a larger buffer for commands of SMALLBUF bytes or more: no ported
     // protocol has one, so they fail here instead
     if (!src || strlen(src) >= sizeof(_cmd)) return -1;
@@ -384,6 +434,11 @@ QxEngine::WalkStep QxEngine::walkStep() {
             if (!strncmp(it.info_type, "ups.alarm", 9) || !strncmp(it.info_type, "ups.status", 10)) break;
             // This one doesn't exist yet
             if (getinfo(it.info_type) == nullptr) break;
+            // Deviation (US-153): the data outlive a restart of the driver here (setup()
+            // keeps the last values), so with battery_voltage_reports_one_pack the
+            // battery.voltage kept can be already multiplied by the packs. Read it again:
+            // qx_initbattery() needs the value of one pack, as after a start of NUT
+            if (_battVoltageReportsOnePack && !strcmp(it.info_type, "battery.voltage")) break;
             continue;
 
         case WalkMode::QUICK_UPDATE:
@@ -402,9 +457,14 @@ QxEngine::WalkStep QxEngine::walkStep() {
         // Instant commands: dstate_addcmd() upstream, here commandOffered() reads the flags
         if (_flags[row] & QX_FLAG_CMD) continue;
 
-        // Setvars: the QX_FLAG_NONUT branch (setvar(NULL) + skip) is not needed by the
-        // ported protocols
-        if (_flags[row] & QX_FLAG_SETVAR) continue;
+        // Setvars
+        if (_flags[row] & QX_FLAG_SETVAR) {
+            // A one-time setvar from ups.conf: setvar(item->info_type, NULL), then skipped.
+            // Without ups.conf options testvar() is false and setvar() returns
+            // STAT_SET_HANDLED without sending anything, so only the skip remains
+            if (_flags[row] & QX_FLAG_NONUT) _flags[row] |= QX_FLAG_SKIP;
+            continue;
+        }
 
         int retcode;
         bool sent = false; // a command went to the transport for this row
@@ -473,6 +533,7 @@ QxEngine::WalkStep QxEngine::walkStep() {
 
 bool QxEngine::claim(UPSData& data) {
     DataScope scope(*this, &data);
+    _claimPauseMs = 0;
     return _sub->claim ? _sub->claim(*this) : false;
 }
 
@@ -541,6 +602,8 @@ QxEngine::Update QxEngine::updateInfoStep(UPSData& data, uint32_t nowMs) {
 
     if (!_walkActive || _walkMode == WalkMode::INIT) {
         _reestablished = false;
+        // buzzmode_init()
+        _buzzmode = "";
 
         // Do a full update (polling) every pollfreq or upon data change (i.e. setvar/instcmd).
         // Upstream compares whole seconds (now > lastpoll + pollfreq); here milliseconds, safe
@@ -568,8 +631,10 @@ QxEngine::Update QxEngine::updateInfoStep(UPSData& data, uint32_t nowMs) {
         _dataChanged = false;
     }
 
-    // ups_status_set() + status_commit()
+    // ups_status_set() + status_commit(); buzzmode_commit() in between upstream
     commitStatus();
+    if (_buzzmode.length() == 0) delinfo("experimental.ups.mode.buzzwords");
+    else setinfo("experimental.ups.mode.buzzwords", _buzzmode.c_str());
 
     // ups_alarm_set() + alarm_commit(), only after a full update as upstream: the RB/FSD
     // texts come from the flags just written, after the texts of the protocol rows
@@ -643,17 +708,33 @@ int QxEngine::battery() {
     return 0;
 }
 
-// qx_initbattery(), nutdrv_qx.c:501-680. Not ported: the ups.conf options
-// battery_voltage_reports_one_pack and runtimecal (without runtimecal upstream returns
-// before the runtime estimate) and the LOG_INFO lines.
+// qx_initbattery(), nutdrv_qx.c:501-680. Not ported: the ups.conf option runtimecal
+// (without it upstream returns before the runtime estimate). The override.battery.* of
+// ups.conf come from setCustomBattery() instead of dstate (US-153). The LOG_INFO lines are
+// written by QxDriver from batteryInfo().
 void QxEngine::initBattery() {
     const char* val;
     bool battPacksKnown = false;
     char buf[24];
 
-    if ((val = getinfo("battery.voltage.high"))) _batt.voltHigh = strtod(val, nullptr);
-    if ((val = getinfo("battery.voltage.low"))) _batt.voltLow = strtod(val, nullptr);
-    if ((val = getinfo("battery.voltage.nominal"))) _batt.voltNom = strtod(val, nullptr);
+    if (_custom.voltHigh > 0) {
+        _batt.voltHigh = _custom.voltHigh;
+        _battInfo.customHigh = true;
+    } else if ((val = getinfo("battery.voltage.high"))) {
+        _batt.voltHigh = strtod(val, nullptr);
+    }
+    if (_custom.voltLow > 0) {
+        _batt.voltLow = _custom.voltLow;
+        _battInfo.customLow = true;
+    } else if ((val = getinfo("battery.voltage.low"))) {
+        _batt.voltLow = strtod(val, nullptr);
+    }
+    if (_custom.voltNom > 0) {
+        _batt.voltNom = _custom.voltNom;
+        _battInfo.customNom = true;
+    } else if ((val = getinfo("battery.voltage.nominal"))) {
+        _batt.voltNom = strtod(val, nullptr);
+    }
 
     // No battery.voltage.{low,high} but a nominal battery voltage: guesstimate them
     // ("No values for battery high/low voltages", "Using 'guesstimation'")
@@ -666,10 +747,30 @@ void QxEngine::initBattery() {
         setinfo("battery.voltage.high", buf);
     }
 
-    val = getinfo("battery.packs");
-    if (val && strspn(val, "0123456789 .") == strlen(val)) {
-        _batt.packs = strtod(val, nullptr);
+    if (_custom.packs > 0) {
+        _batt.packs = _custom.packs;
         battPacksKnown = true;
+        _battInfo.packsSource = QxPacksSource::Custom;
+    } else {
+        val = getinfo("battery.packs");
+        if (val && strspn(val, "0123456789 .") == strlen(val)) {
+            _batt.packs = strtod(val, nullptr);
+            battPacksKnown = true;
+            _battInfo.packsSource = QxPacksSource::Ups;
+        }
+    }
+
+    if (_battVoltageReportsOnePack) {
+        // The battery.voltage already read is not yet multiplied by the packs learned just
+        // above (qx_multiply_battvolt() ran with packs = 1): adjust it now
+        if (_battVoltageReportsOnePackConsidered) {
+            val = getinfo("battery.voltage");
+            if (val && battPacksKnown && _batt.packs > 1) {
+                _batt.voltAct = strtod(val, nullptr) * _batt.packs;
+                snprintf(buf, sizeof(buf), "%.2f", _batt.voltAct);
+                setinfo("battery.voltage", buf);
+            }
+        }
     }
 
     // Guesstimation: init values if not provided by device/overrides
@@ -682,10 +783,16 @@ void QxEngine::initBattery() {
                 // therefore choose the one with the highest multiplier.
                 for (int i = 0; packs[i] > 0; i++) {
                     if (packs[i] * _batt.voltAct > 1.25 * _batt.voltNom) continue;
-                    if (packs[i] * _batt.voltAct < 0.8 * _batt.voltNom) break; // "Can't autodetect"
+                    if (packs[i] * _batt.voltAct < 0.8 * _batt.voltNom) {
+                        _battInfo.autodetectFailed = true; // "Can't autodetect"
+                        break;
+                    }
                     _batt.packs = packs[i]; // "Autodetected %.0f as number of battery packs"
+                    _battInfo.packsSource = QxPacksSource::Detected;
                     break;
                 }
+            } else {
+                _battInfo.autodetectFailed = true; // "Can't autodetect"
             }
         }
 
@@ -693,4 +800,10 @@ void QxEngine::initBattery() {
         battery();
         // runtimecal not set: "Battery runtime will not be calculated"
     }
+
+    _battInfo.packs = _batt.packs;
+    _battInfo.voltNom = _batt.voltNom;
+    _battInfo.voltLow = _batt.voltLow;
+    _battInfo.voltHigh = _batt.voltHigh;
+    _battInfo.voltAct = _batt.voltAct;
 }

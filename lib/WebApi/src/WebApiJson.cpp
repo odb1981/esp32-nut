@@ -1,7 +1,25 @@
 #include "WebApiJson.h"
 #include "NUTServer.h"
 #include "NetHostname.h"
+#include "FirmwareVersion.h"
+#include "ReleaseInfo.h"
 #include <string.h>
+
+// -?(0|[1-9][0-9]*)(\.[0-9]+)?: the JSON number grammar without exponent. A leading zero
+// ("0665"), a bare sign or dot, "5." and ".5" are not JSON numbers (#180)
+bool WebApiJson::isJsonNumber(const String& v) {
+    const char* p = v.c_str();
+    if (*p == '-') p++;
+    if (*p == '0') p++;
+    else if (*p >= '1' && *p <= '9') { while (*p >= '0' && *p <= '9') p++; }
+    else return false;
+    if (*p == '.') {
+        p++;
+        if (!(*p >= '0' && *p <= '9')) return false;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    return *p == '\0';
+}
 
 String WebApiJson::generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOverride>* overrides) {
     if (!usb_ups) {
@@ -33,28 +51,10 @@ String WebApiJson::generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOve
             continue; // Skip internal status flags
         }
         
-        bool isNumeric = true;
-        bool hasDot = false;
-        if (param.value.length() == 0) isNumeric = false;
-        for (int i = 0; i < param.value.length(); i++) {
-            if (i == 0 && param.value[i] == '-') continue;
-            if (param.value[i] == '.') {
-                if (hasDot) { isNumeric = false; break; }
-                hasDot = true;
-                continue;
-            }
-            if (!isdigit(param.value[i])) {
-                isNumeric = false;
-                break;
-            }
-        }
-        
-        if (isNumeric) {
-            if (hasDot) doc[param.key] = serialized(param.value); // Use serialized for floats to preserve formatting
-            else doc[param.key] = param.value.toInt();
-        } else {
-            doc[param.key] = param.value;
-        }
+        // A JSON number written as is, keeping its digits; anything else (firmware "02303.02",
+        // vendor id "0665") stays a string (#180)
+        if (isJsonNumber(param.value)) doc[param.key] = serialized(param.value);
+        else doc[param.key] = param.value;
     }
 
     // US-146: ups.realpower estimated by the board (not measured by the UPS nor computed by the
@@ -103,6 +103,16 @@ String WebApiJson::generateUpsVars(IUpsSource* usb_ups, const std::vector<NutOve
     std::string out_std;
     serializeJson(doc, out_std);
     return String(out_std.c_str());
+}
+
+void WebApiJson::clockStatusJson(JsonObject clock, bool synced, const String& zone, const String& local,
+                                 const String& abbr) {
+    clock["synced"] = synced;
+    clock["zone"] = zone.c_str();
+    if (synced) {
+        clock["local"] = local.c_str();
+        clock["abbr"] = abbr.c_str();
+    }
 }
 
 void WebApiJson::upsStatusJson(JsonObject ups, IUpsSource* src) {
@@ -504,6 +514,7 @@ String WebApiJson::boardSettingsJson(const BoardConfig& board, const BoardSettin
         JsonObject q = doc["qx"].to<JsonObject>();
         q["protocol"] = settings.qx_protocol;
         q["novendor"] = settings.qx_novendor;
+        q["battery_voltage_reports_one_pack"] = settings.qx_one_pack; // US-153
         JsonArray names = q["protocols"].to<JsonArray>();
         char name[QX_PROTOCOL_NAME_MAX];
         for (const QxSubdriver* const* s = QX_SUBDRIVER_LIST; *s; s++) {
@@ -586,6 +597,12 @@ int WebApiJson::checkBoardSettingsBody(JsonVariantConst body, const BoardConfig&
     if (!novendor.isUnbound()) {
         if (!novendor.is<bool>()) return sendError(response, 400, "Invalid request");
         next.qx_novendor = novendor.as<bool>();
+    }
+    // US-153: battery_voltage_reports_one_pack of the Q* driver
+    JsonVariantConst onePack = obj["qx_battery_voltage_reports_one_pack"];
+    if (!onePack.isUnbound()) {
+        if (!onePack.is<bool>()) return sendError(response, 400, "Invalid request");
+        next.qx_one_pack = onePack.as<bool>();
     }
     return 0;
 }
@@ -672,6 +689,10 @@ static String ethSpiJsonImpl(const BoardConfig& board, const EthSpiSettings& set
     }
     JsonArray strapping = doc["strapping"].to<JsonArray>();
     for (uint8_t i = 0; i < board.spi_eth.strapping_count && i < 4; i++) strapping.add(board.spi_eth.strapping[i]);
+    // US-171: status LED pins, allowed with a warning (the LED is not started then)
+    JsonArray led_pins = doc["led_pins"].to<JsonArray>();
+    if (board.led.pin >= 0) led_pins.add(board.led.pin);
+    if (board.led.power_pin >= 0) led_pins.add(board.led.power_pin);
     JsonObject status = doc["status"].to<JsonObject>();
     status["state"] = state;
     if (reason && reason[0] != '\0') status["reason"] = reason;
@@ -759,6 +780,14 @@ int WebApiJson::checkEthSpiBody(JsonVariantConst body, const BoardConfig& board,
                  (int)straps[i]);
         warnings.add(msg);
     }
+    int8_t leds[ETH_SPI_PIN_COUNT];
+    const uint8_t n_leds = ledPinWarnings(board, next, leds);
+    for (uint8_t i = 0; i < n_leds; i++) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "GPIO %d is a status LED pin: the LED stays off while the W5500 is enabled",
+                 (int)leds[i]);
+        warnings.add(msg);
+    }
     std::string out;
     serializeJson(doc, out);
     response = String(out.c_str());
@@ -782,13 +811,103 @@ void WebApiJson::hostnameJson(JsonObject out, const String& in_use, const String
     out["default"] = def;
 }
 
-String WebApiJson::nutOverridesJson(const std::vector<NutOverride>& list, IUpsSource* usb_ups) {
+namespace {
+
+// 400 {"error": message, "field": name} of the static IP (US-162)
+int sendStaticIpError(String& response, StaticIp::Error error, StaticIp::Field field) {
+    JsonDocument doc;
+    doc["error"] = StaticIp::errorMessage(error);
+    doc["field"] = StaticIp::fieldName(field);
+    std::string out;
+    serializeJson(doc, out);
+    response = String(out.c_str());
+    return 400;
+}
+
+// One address of the body: a dotted string, or (optional) missing / "" for 0
+bool readStaticIpAddress(JsonVariantConst value, bool optional, uint32_t& out) {
+    if (optional && (value.isNull() || (value.is<const char*>() && value.as<const char*>()[0] == '\0'))) {
+        out = 0;
+        return true;
+    }
+    return value.is<const char*>() && StaticIp::parse(value.as<const char*>(), out);
+}
+
+} // namespace
+
+int WebApiJson::checkStaticIpBody(JsonVariantConst body, const StaticIpConfig& saved, StaticIpConfig& next,
+                                  String& response) {
+    JsonVariantConst enabled = body["enabled"];
+    if (!enabled.is<bool>()) return sendError(response, 400, "Invalid request");
+    if (!enabled.as<bool>()) {
+        next = saved;
+        next.enabled = false;
+        return 0;
+    }
+    struct FieldRule {
+        const char* key;
+        uint32_t StaticIpConfig::*addr;
+        StaticIp::Error error;
+        StaticIp::Field field;
+        bool optional;
+    };
+    static const FieldRule rules[] = {
+        { "ip", &StaticIpConfig::ip, StaticIp::Error::INVALID_IP, StaticIp::Field::IP, false },
+        { "mask", &StaticIpConfig::mask, StaticIp::Error::INVALID_MASK, StaticIp::Field::MASK, false },
+        { "gateway", &StaticIpConfig::gateway, StaticIp::Error::INVALID_GATEWAY, StaticIp::Field::GATEWAY, false },
+        { "dns1", &StaticIpConfig::dns1, StaticIp::Error::INVALID_DNS1, StaticIp::Field::DNS1, false },
+        { "dns2", &StaticIpConfig::dns2, StaticIp::Error::INVALID_DNS2, StaticIp::Field::DNS2, true },
+    };
+    StaticIpConfig parsed;
+    parsed.enabled = true;
+    for (const FieldRule& rule : rules) {
+        if (!readStaticIpAddress(body[rule.key], rule.optional, parsed.*rule.addr)) {
+            return sendStaticIpError(response, rule.error, rule.field);
+        }
+    }
+    StaticIp::Field field = StaticIp::Field::NONE;
+    const StaticIp::Error error = StaticIp::validate(parsed, field);
+    if (error != StaticIp::Error::NONE) return sendStaticIpError(response, error, field);
+    next = parsed;
+    return 0;
+}
+
+void WebApiJson::staticIpJson(JsonObject out, const StaticIpConfig& config, bool paused) {
+    out["enabled"] = config.enabled;
+    out["ip"] = StaticIp::format(config.ip);
+    out["mask"] = StaticIp::format(config.mask);
+    out["gateway"] = StaticIp::format(config.gateway);
+    out["dns1"] = StaticIp::format(config.dns1);
+    out["dns2"] = StaticIp::format(config.dns2);
+    out["paused"] = paused;
+}
+
+String WebApiJson::nutOverridesJson(const std::vector<NutOverride>& list, IUpsSource* usb_ups, bool ignorelb) {
     JsonDocument doc;
     doc["max"] = (unsigned)NutOverrides::MAX_COUNT;
     doc["max_value_length"] = (unsigned)NutOverrides::MAX_VALUE_LENGTH;
     doc["max_description_length"] = (unsigned)NutOverrides::MAX_DESCRIPTION_LENGTH;
-    JsonArray arr = doc["overrides"].to<JsonArray>();
     bool connected = usb_ups && usb_ups->isConnected();
+    // US-158: the flag and the pairs it can compare on the current data
+    JsonObject lb = doc["ignorelb"].to<JsonObject>();
+    lb["on"] = ignorelb;
+    JsonArray missing_arr = lb["missing"].to<JsonArray>();
+    if (connected) {
+        String missing;
+        lb["method"] = lowBatteryMethodName(usb_ups->lowBatteryMethod(missing));
+        // "a, b, c" of UPSData::lowBatteryMethod() as an array
+        const char* p = missing.c_str();
+        while (*p) {
+            const char* comma = strstr(p, ", ");
+            size_t n = comma ? (size_t)(comma - p) : strlen(p);
+            missing_arr.add(std::string(p, n).c_str());
+            p += n;
+            if (comma) p += 2;
+        }
+    } else {
+        lb["method"] = "unknown";
+    }
+    JsonArray arr = doc["overrides"].to<JsonArray>();
     for (const auto& o : list) {
         JsonObject obj = arr.add<JsonObject>();
         obj["key"] = o.key;
@@ -807,6 +926,15 @@ String WebApiJson::nutOverridesJson(const std::vector<NutOverride>& list, IUpsSo
     std::string out;
     serializeJson(doc, out);
     return String(out.c_str());
+}
+
+int WebApiJson::checkIgnoreLbBody(const String& body, bool& on, String& response) {
+    JsonDocument req;
+    if (body.length() > 256 || deserializeJson(req, body.c_str())) return sendError(response, 400, "Invalid request");
+    JsonVariantConst v = req["on"];
+    if (!v.is<bool>()) return sendError(response, 400, "Invalid request");
+    on = v.as<bool>();
+    return 0;
 }
 
 int WebApiJson::checkNutOverridesBody(const String& body, std::vector<NutOverride>& next, String& response) {
@@ -1038,39 +1166,51 @@ int WebApiJson::checkTimeBody(JsonVariantConst body, const TimeSettings& current
     return 0;
 }
 
-// --- Online firmware update ---
+// --- Firmware update check (US-155: done by the browser) ---
 
-String WebApiJson::updateStatusJson(const UpdateStatus& s) {
+String WebApiJson::updateInfoJson(const char* current, const char* repo, const char* asset_suffix,
+                                  bool auto_check) {
     JsonDocument doc;
-    doc["current"] = s.current.c_str();
-    doc["latest"] = s.latest.c_str();
-    doc["available"] = updateAvailable(s.current, s.latest);
-    doc["installable"] = updateInstallable(s);
-    doc["release_build"] = isReleaseBuild(s.current);
-    doc["release_url"] = s.release_url.c_str();
-    JsonObject asset = doc["asset"].to<JsonObject>();
-    asset["name"] = s.asset_name.c_str();
-    asset["size"] = s.asset_size;
-    asset["verified"] = s.asset_verified;
-    doc["checked"] = s.checked;
-    doc["last_check_ok"] = s.last_check_ok;
-    if (s.checked) {
-        doc["checked_age_s"] = s.checked_age_s;
-    } else {
-        doc["checked_age_s"] = nullptr;
-    }
-    doc["error"] = s.error.c_str();
-    doc["phase"] = updatePhaseName(s.phase);
-    doc["progress"] = s.progress;
-    doc["auto_check"] = s.auto_check;
+    doc["current"] = current ? current : "";
+    doc["release_build"] = isReleaseBuild(current);
+    doc["repo"] = repo ? repo : "";
+    doc["ota_asset_template"] = releaseAssetName(String("{tag}"), asset_suffix).c_str();
+    doc["auto_check"] = auto_check;
     std::string out;
     serializeJson(doc, out);
     return String(out.c_str());
 }
 
-void WebApiJson::updateSummaryJson(JsonObject out, const UpdateStatus& s) {
-    out["available"] = updateAvailable(s.current, s.latest);
-    out["latest"] = s.latest.c_str();
+void WebApiJson::taskStacksJson(JsonObject out, const TaskStackReading* r, size_t n) {
+    for (size_t i = 0; r && i < n; i++) {
+        if (r[i].present) out[r[i].name] = r[i].free_bytes;
+    }
+}
+
+// One failure of "alloc_failed": caps as eight hex digits, to read against MALLOC_CAP_*
+static void allocFailLastJson(JsonObject out, const AllocFailRecord& r) {
+    char caps[11];
+    snprintf(caps, sizeof(caps), "0x%08lX", (unsigned long)r.caps);
+    out["size"] = r.size;
+    out["caps"] = caps;
+    out["task"] = (const char*)r.task;
+    out["uptime_s"] = r.uptime_s;
+}
+
+void WebApiJson::memDiagJson(JsonObject out, const MemDiagData& m) {
+    // Fragmentation shows up in multi-day soak tests (review S6)
+    out["heap_free"] = m.heap_free;
+    out["heap_min_free"] = m.heap_min_free;
+    out["heap_largest_block"] = m.heap_largest_block;
+    out["heap_total"] = m.heap_total;
+    JsonObject failed = out["alloc_failed"].to<JsonObject>();
+    failed["count"] = m.current.count;
+    if (m.current.count > 0) allocFailLastJson(failed["last"].to<JsonObject>(), m.current);
+    if (m.has_previous) {
+        JsonObject prev = failed["previous_boot"].to<JsonObject>();
+        prev["count"] = m.previous.count;
+        allocFailLastJson(prev["last"].to<JsonObject>(), m.previous);
+    }
 }
 
 int WebApiJson::checkUpdateSettingsBody(JsonVariantConst body, bool& auto_check, String& response) {
@@ -1081,9 +1221,6 @@ int WebApiJson::checkUpdateSettingsBody(JsonVariantConst body, bool& auto_check,
     return 0;
 }
 
-const char* WebApiJson::restartBlockedReason(bool upload_running, UpdatePhase phase) {
-    if (upload_running || phase == UpdatePhase::Downloading || phase == UpdatePhase::Restarting) {
-        return "A firmware update is in progress";
-    }
-    return nullptr;
+const char* WebApiJson::restartBlockedReason(bool upload_running) {
+    return upload_running ? "A firmware update is in progress" : nullptr;
 }

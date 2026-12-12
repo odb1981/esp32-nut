@@ -4,18 +4,19 @@
 
 *🇬🇧 [Read in English](README.md)*
 
-> [!WARNING]
-> **Aggiorni da una versione v1.5.x o precedente? Installa la v1.6.x o successive con il [web installer](https://maverick1982.github.io/esp32-nut/), non con un aggiornamento OTA.**
->
-> La v1.6 aggiunge una nuova partizione della flash (`coredump`) che conserva i dettagli dei crash per la diagnostica. Un aggiornamento OTA non può modificare la tabella delle partizioni: la scheda funzionerebbe, ma senza quella partizione.
->
-> Quando l'installer chiede **"Do you want to erase the device before installing?"**, lascia **"Erase device" deselezionato** e premi **Next**: le impostazioni Wi-Fi e NUT vengono conservate. Selezionalo solo se vuoi un'installazione pulita (la scheda ripartirà in modalità configurazione con l'access point `NUT_ESP32_Config`).
->
-> Dopo questa installazione, una tantum, gli aggiornamenti successivi si possono di nuovo fare via OTA.
-
 Un firmware open-source per schede ESP32-S3 (Wi-Fi, oppure Ethernet con un modulo W5500) ed ESP32-P4 (Ethernet) che funge da **Server NUT (Network UPS Tools) bridge** standalone. Si connette a un gruppo di continuità (UPS) USB (Eaton, APC, CyberPower, Powercom e altri) tramite USB Host e ne espone i dati sulla rete locale utilizzando il protocollo standard NUT (porta 3493) e un'interfaccia web integrata.
 
 Questo progetto permette di integrare facilmente il tuo UPS (che magari dispone solo della porta USB) in sistemi come Home Assistant, TrueNAS, Synology o qualsiasi altro client NUT senza la necessità di tenere acceso un Raspberry Pi o un PC 24 ore su 24.
+
+**Indice**
+
+- [Funzionalità](#-funzionalità)
+- [UPS Supportati](#-ups-supportati)
+- [Screenshot](#-screenshot)
+- [Requisiti Hardware & Cablaggio](#-requisiti-hardware--cablaggio)
+- [Guida all'uso](#-guida-alluso): [Flashing](#1-caricare-il-firmware-flashing) · [Primo Avvio](#2-primo-avvio-e-configurazione) · [Login alla Web UI](#3--login-alla-web-ui) · [Utilizzo](#4-utilizzo-quotidiano) · [Altre Impostazioni](#5-altre-impostazioni)
+- [Supporta il Progetto](#-supporta-il-progetto)
+- [Licenza](#-licenza)
 
 ## 🌟 Funzionalità
 
@@ -71,7 +72,7 @@ Il firmware utilizza le mappature HID ufficiali del progetto Network UPS Tools (
 - CyberPower UT650EG, UT850EG
 - CyberPower CP 1350C / CP1350AVRLCD
 - CyberPower CP1500AVRLCDa
-- CyberPower CP1500EPFCLCD, CP1600EPFCLCD
+- CyberPower CP900EPFCLCD, CP1500EPFCLCD, CP1600EPFCLCD
 - CyberPower CP2000EIPFCRM2U
 - CyberPower CP1500PFCLCDa
 - CyberPower CP1500PFCRM2U
@@ -142,14 +143,17 @@ Alcuni UPS si presentano sulla USB come dispositivi HID ma inviano i dati con un
 - Legrand KEOR SP 600 VA (Protocol `mustek`)
 - Cleanline Evolution 1000 (Protocol `mustek`)
 - Powerwalker VI 600 SW (Protocol `mustek`)
+- APC SRV2KI-E (Protocol `voltronic`, bridge USB seriale XR21V1410)
 </details>
 
-- **Supportati**: gli UPS che NUT gestisce con il sottodriver USB `krauler`, `fabula`, `hunnox` o `cypress`: quelli con ID USB `0001:0000` (per esempio Krauler, Fideltronik/MEC LUPUS, Hunnox e altri UPS con nome prodotto USB `MEC0003`) e quelli con il bridge USB Cypress (per esempio gli UPS Voltronic Power con ID USB `0665:5161`, venduti come Legrand KEOR SP, IPPON e altre marche, Phoenixtec Innova, Unitek Alpha 1200Sx). Protocolli: `megatec`, `megatec/old`, `mustek`, `zinto`, `hunnox`, `innovatae` e `q1`.
+- **Supportati**: gli UPS che NUT gestisce con il sottodriver USB `krauler`, `fabula`, `hunnox` o `cypress`: quelli con ID USB `0001:0000` (per esempio Krauler, Fideltronik/MEC LUPUS, Hunnox e altri UPS con nome prodotto USB `MEC0003`) e quelli con il bridge USB Cypress (per esempio gli UPS Voltronic Power con ID USB `0665:5161`, venduti come Legrand KEOR SP, IPPON e altre marche, Phoenixtec Innova, Unitek Alpha 1200Sx). Protocolli: `voltronic`, `voltronic-qs-hex`, `megatec`, `megatec/old`, `mustek`, `zinto`, `hunnox`, `innovatae` e `q1`.
+- **USB seriale**: gli UPS Q\* la cui porta USB è un dispositivo CDC-ACM o un bridge XR21V1410 (`04e2:1410`, per esempio l'APC SRV2KI-E) usano gli stessi protocolli su una linea seriale, come `nutdrv_qx` di NUT su una porta seriale (2400 baud, 8N1). Il System Log mostra le impostazioni della linea e l'export della diagnostica USB ha una sezione `serial` accanto a quella `qx` ([ADR 0014](docs/adr/0014-usb-serial-transport.md)).
+- **`voltronic`**: le opzioni `ups.conf` del sottodriver voltronic di NUT (impostazioni delle capacità come `bypass_alarm`, `reset_to_default`, i limiti del bypass) non sono ancora offerte: la scheda si comporta come NUT senza di esse.
 - **Impostazioni**: se il tuo UPS in NUT richiede `protocol` o `novendor` in `ups.conf`, impostali in **Board Settings** > **Q\* UPS driver** (vedi [Altre Impostazioni](#5-altre-impostazioni)). `langid_fix` viene applicato da solo quando l'UPS ne ha bisogno.
 - **Non ancora supportati**: gli UPS Q\* con altri adattatori USB (`phoenix`, `ippon`, `sgs`, … in NUT, per esempio Mustek Powermust `06da:0003` e GE serie EP). La scheda li riconosce e la Web UI indica che non sono ancora supportati.
 
 > [!NOTE]
-> Gli UPS con un convertitore USB-seriale (USB CDC, CH340, …) o un protocollo proprietario non sono supportati.
+> Gli UPS con un altro convertitore USB-seriale (CH340, CP210x, FTDI, …) o un protocollo proprietario non sono ancora supportati. Un dispositivo USB seriale che la scheda riconosce ma su cui non riesce ad avviare un protocollo viene indicato come non ancora supportato, con il motivo nel System Log ([ADR 0014](docs/adr/0014-usb-serial-transport.md)).
 
 ## 📸 Screenshot
 
@@ -194,8 +198,8 @@ L'UPS richiede VBUS dall'host oltre a D+, D- e GND. **Provato su hardware:** un 
 ### ESP32-P4 (Ethernet)
 
 Al posto dell'ESP32-S3 si può usare una scheda ESP32-P4 con porta Ethernet:
-- **Schede supportate**: Waveshare ESP32-P4-ETH (anche la versione PoE), Waveshare ESP32-P4-WIFI6-POE-ETH (provata, [#108](https://github.com/maverick1982/esp32-nut/issues/108); il chip Wi-Fi ESP32-C6 non viene usato, la scheda funziona via Ethernet) e le schede che seguono il design di riferimento Espressif (PHY IP101). Una scheda cablata in modo diverso richiede un suo profilo: apri una issue.
-- **UPS**: sulla porta USB 2.0 High-Speed (l'header a 4 pin J3 sulla Waveshare ESP32-P4-ETH). Su questa scheda la porta USB-C non è una porta host: un adattatore OTG collegato lì non vede mai l'UPS. Usa sul J3 un cavo da JST 1,25 mm a 4 pin a presa USB-A, con tutti e quattro i fili: l'UPS ha bisogno della linea a 5V per rilevare l'host, e con solo GND, D- e D+ collegati non compare. ([#140](https://github.com/maverick1982/esp32-nut/discussions/140))
+- **Schede supportate**: Waveshare ESP32-P4-ETH (anche la versione PoE), Waveshare ESP32-P4-WIFI6-POE-ETH (provata, [#108](https://github.com/maverick1982/esp32-nut/issues/108); il chip Wi-Fi ESP32-C6 non viene usato, la scheda funziona via Ethernet), Waveshare ESP32-P4-NANO (provata da [Z3r0Auth](https://github.com/Z3r0Auth) su una scheda v3, [#119](https://github.com/maverick1982/esp32-nut/issues/119); stesso cablaggio Ethernet, anche qui l'ESP32-C6 non viene usato) e le schede che seguono il design di riferimento Espressif (PHY IP101). Una scheda cablata in modo diverso richiede un suo profilo: apri una issue.
+- **UPS**: sulla porta USB 2.0 High-Speed (l'header a 4 pin J3 sulla Waveshare ESP32-P4-ETH). Su questa scheda la porta USB-C non è una porta host: un adattatore OTG collegato lì non vede mai l'UPS. Usa sul J3 un cavo da JST 1,25 mm a 4 pin a presa USB-A, con tutti e quattro i fili: l'UPS ha bisogno della linea a 5V per rilevare l'host, e con solo GND, D- e D+ collegati non compare. Sulla Waveshare ESP32-P4-NANO la porta High-Speed è la presa USB-A: il cavo dell'UPS si collega direttamente, senza adattatori. ([#140](https://github.com/maverick1982/esp32-nut/discussions/140))
 - **Rete**: solo via cavo. L'indirizzo arriva via DHCP e il nome host è `esp32-nut-xxxxxx` (ultimi 3 byte del MAC). Non ci sono Wi-Fi né access point.
 - **Due immagini, una per revisione del chip**:
 
@@ -213,8 +217,9 @@ Grazie a [rtadams89](https://github.com/rtadams89) per il supporto ESP32-P4 ed E
 Un ESP32-S3 può usare l'Ethernet via cavo con un modulo SPI W5500: un modulo esterno collegato alla DevKit, oppure una scheda con il W5500 integrato. Non esiste uno schema di pin comune tra queste schede, quindi i pin li inserisci sempre tu nella scheda **Network** ([#64](https://github.com/maverick1982/esp32-nut/issues/64)).
 
 - **Fili**: SCK, MOSI, MISO e CS sono obbligatori; INT e RST sono facoltativi. Alimenta il modulo a 3,3 V e collega GND. Senza INT la scheda legge il chip a intervalli regolari; senza RST non viene fatto il reset hardware del modulo.
-- **Pin non ammessi** (la pagina li rifiuta): GPIO 19-20 (porta USB dell'UPS), 22-25 (non presenti sull'ESP32-S3), 26-37 (flash e PSRAM), 43-44 (console seriale), i pin del LED di stato (48 e 38 sulla DevKit) e lo stesso GPIO in due campi.
+- **Pin non ammessi** (la pagina li rifiuta): GPIO 19-20 (porta USB dell'UPS), 22-25 (non presenti sull'ESP32-S3), 26-37 (flash e PSRAM), 43-44 (console seriale) e lo stesso GPIO in due campi.
 - **Pin di strapping** (GPIO 0, 3, 45, 46): ammessi con un avviso, perché la scheda potrebbe non avviarsi se il modulo ne tiene uno alto o basso all'accensione.
+- **Pin del LED di stato** (48 e 38 sulla DevKit): ammessi con un avviso, per le schede che hanno il W5500 su uno di essi, come la LilyGO T-ETH-Elite. Finché il W5500 è attivo e usa uno di questi pin, la scheda non avvia il LED di stato e **Board Settings** non mostra la sezione **Status LED**. Con il W5500 spento il LED torna a funzionare, con le impostazioni salvate.
 - **Attivazione**: nella scheda **Network**, sezione **Ethernet module (W5500)**, attiva **Use a W5500 module**, inserisci i GPIO e salva. La scheda si riavvia. I valori di esempio in grigio (SCK 12, MOSI 11, MISO 13, CS 10, INT 9, RST 14) sono sei pin adiacenti sul connettore della DevKitC-1, nessuno di strapping.
 - **Collegamento da usare** (**Link to use**): con il modulo attivo la sezione W5500 offre tre scelte. È attivo un solo collegamento alla volta e la scheda ha lo stesso nome host su entrambi (quello della scheda **Network**, oppure il predefinito `esp32-nut-xxxxxx`).
   - **Automatic** (predefinito): Ethernet se il cavo ha il link e riceve un indirizzo in DHCP, altrimenti Wi-Fi. Se il cavo viene staccato mentre la scheda è accesa, passa al Wi-Fi entro 30 s e torna all'Ethernet quando il cavo viene ricollegato; ogni passaggio lascia una riga nel **System Log**. Se il cavo ha il link ma il router non gli dà un indirizzo, la scheda resta sul Wi-Fi e riprova il cavo quando viene ricollegato, oppure dopo 5 minuti. Il passaggio richiede una rete Wi-Fi configurata: non va mai verso l'access point né parte da lì.
@@ -232,6 +237,7 @@ Un ESP32-S3 può usare l'Ethernet via cavo con un modulo SPI W5500: un modulo es
 | Modulo esterno su ESP32-S3 DevKit (Mickel4711) | 12 | 11 | 13 | 10 | 9 | 3 | Porta `USB` della DevKit | [#94](https://github.com/maverick1982/esp32-nut/issues/94), provato ([#64](https://github.com/maverick1982/esp32-nut/issues/64)) |
 | Waveshare ESP32-S3-ETH / ESP32-S3-POE-ETH | 13 | 11 | 12 | 14 | 10 | 9 | USB-C, non documentata come host: può servire un adattatore OTG | [Wiki Waveshare](https://www.waveshare.com/wiki/ESP32-S3-ETH), provata con il modulo PoE ([#64](https://github.com/maverick1982/esp32-nut/issues/64)) |
 | LilyGO T-ETH-Lite S3 | 10 | 12 | 11 | 9 | 13 | 14 | Non nota | [`utilities.h`](https://github.com/Xinyuan-LilyGO/LilyGO-T-ETH-Series) (il wiki riporta valori diversi) |
+| LilyGO T-ETH-Elite (ESP32-S3) | 48 | 21 | 47 | 45 | 14 | - | USB-C; con l'alimentazione PoE porta l'interruttore **OTG SW** su ON perché la porta fornisca i 5 V | [`utilities.h`](https://github.com/Xinyuan-LilyGO/LilyGO-T-ETH-Series) (`LILYGO_T_ETH_ELITE_ESP32S3`); il LED di stato resta spento (GPIO 48), come il LED verde della scheda (GPIO 38); segnalata nella [#200](https://github.com/maverick1982/esp32-nut/issues/200) |
 
 ### Case in Stampa 3D (Opzionale)
 
@@ -255,6 +261,8 @@ Puoi installare il firmware direttamente dal tuo browser senza scaricare alcun p
 
 L'installer ha un pulsante per le schede ESP32-S3 generiche, uno per Arduino Nano ESP32 e due per le schede ESP32-P4, uno per revisione del chip (vedi [ESP32-P4 (Ethernet)](#esp32-p4-ethernet)). Per il Nano, collega **B1 a GND** durante il reset prima di selezionare la porta seriale.
 
+Quando l'installer chiede **"Do you want to erase the device before installing?"**, lascia **"Erase device" deselezionato** e premi **Next** per conservare le impostazioni Wi-Fi e NUT. Selezionalo solo per un'installazione pulita: la scheda riparte come al primo avvio (vedi [Primo Avvio e Configurazione](#2-primo-avvio-e-configurazione)).
+
 Se l'installer trova la scheda ma si ferma con "Failed to initialize", la scheda non è entrata da sola in modalità download. Tieni premuto il pulsante **BOOT** mentre clicchi **Install** (o mentre colleghi il cavo USB) e rilascialo quando l'installer si collega. Se non basta, scrivi il pacchetto della release con esptool (vedi **Pacchetti delle release** qui sotto).
 
 **Opzione B: Compilazione Manuale tramite PlatformIO**
@@ -264,6 +272,14 @@ Se l'installer trova la scheda ma si ferma con "Failed to initialize", la scheda
 4. Clicca su **Build** e poi su **Upload**.
 
 Gli ambienti PlatformIO sono `esp32-s3-standard`, `arduino-nano-esp32`, `esp32-p4-eth` (ESP32-P4 v3.1 o successive) ed `esp32-p4-eth-v1` (ESP32-P4 prima della v3). Per il Nano entra in modalità ROM download (B1 a GND durante il reset) e carica l'immagine completa; il normale upload Arduino DFU non è supportato da questo firmware.
+
+**Test unitari nativi**
+I test unitari girano sul PC con `pio test -e native` e usano il compilatore C++ presente nel `PATH`:
+- **Linux**: GCC (per esempio `build-essential` su Debian e Ubuntu).
+- **macOS**: Apple Clang (`xcode-select --install`).
+- **Windows**: il GCC di [MSYS2](https://www.msys2.org/), ambiente UCRT64. Installa MSYS2, esegui `pacman -S mingw-w64-ucrt-x86_64-gcc` nella shell *MSYS2 UCRT64* e aggiungi `C:\msys64\ucrt64\bin` al `PATH`.
+
+Diversi test confrontano le tabelle dei driver con i sorgenti di NUT, in `nut_repo/` al commit indicato nella prima riga di `nut_repo.commit`. Se `nut_repo/` manca, il primo `pio test -e native` scarica quel commit (serve `git` nel `PATH`); un `nut_repo/` esistente non viene mai modificato. Senza accesso alla rete va clonato a mano: `git clone https://github.com/networkupstools/nut nut_repo`, poi `git -C nut_repo checkout <commit>`.
 
 **Pacchetti delle release**
 Ogni [release](https://github.com/maverick1982/esp32-nut/releases) ha uno zip per scheda: `esp32-nut-vX.Y.Z.zip` (ESP32-S3), `esp32-nut-vX.Y.Z-arduino-nano-esp32.zip` (Arduino Nano ESP32), `esp32-nut-vX.Y.Z-esp32-p4-eth.zip` (ESP32-P4 v3.1 o successive) ed `esp32-nut-vX.Y.Z-esp32-p4-eth-v1.zip` (ESP32-P4 prima della v3). Dentro, `firmware.factory.bin` è l'immagine completa da scrivere a `0x0` (per esempio `esptool write-flash 0x0 firmware.factory.bin`, oppure `esptool.py write_flash 0x0 firmware.factory.bin` con esptool v4) e `README.txt` spiega gli altri file. Per un aggiornamento OTA carica lo zip o il suo `firmware.bin`.
@@ -286,7 +302,7 @@ La Web UI è protetta da nome utente e password.
 - **Regole**: nome utente da 1 a 32 caratteri stampabili, password da 8 a 64 byte (da 8 a 64 caratteri ASCII semplici; lettere accentate ed emoji occupano 2-4 byte ciascuna). La password è salvata come hash PBKDF2-SHA256 con salt, mai in chiaro.
 - **Tutto richiede il login**: ogni pagina e ogni API, compreso l'aggiornamento firmware OTA.
 - **Sessione**: termina dopo 30 minuti senza richieste (un'interfaccia aperta continua ad aggiornarsi, quindi resti connesso finché è aperta) e a ogni riavvio. Per uscire usa il pulsante **Log out** nella barra laterale.
-- **Remember me**: se spunti la casella al login, la sessione dura 30 giorni e sopravvive a riavvii e aggiornamenti firmware. Al massimo 8 dispositivi possono essere ricordati: il login su un 9° disconnette il più vecchio.
+- **Remember me**: se spunti la casella al login, la sessione dura 30 giorni dall'ultima visita e sopravvive a riavvii e aggiornamenti firmware. Al massimo 8 dispositivi possono essere ricordati: il login su un 9° disconnette il più vecchio.
 - **Log out of all devices**: il pulsante nella barra laterale chiude tutte le sessioni, comprese quelle ricordate.
 - **Password sbagliate**: dopo 5 password sbagliate di fila, ogni tentativo successivo deve attendere 1 s, poi 2, 4… fino a 60 s. Nessun blocco permanente, e intanto NUT continua a funzionare.
 - **Comandi di spegnimento**: i comandi di carico e spegnimento (`load.off`, `shutdown.*`, …) si eseguono dalla pagina **UPS Commands** dopo una conferma, anche in modalità Access Point.
@@ -295,7 +311,7 @@ La Web UI è protetta da nome utente e password.
 - **Modalità Access Point** (doppio reset entro 3 secondi): la Web UI è accessibile senza login, come prima. Dà accesso completo: credenziali, impostazioni NUT, OTA, comandi e parametri dell'UPS. Tieni la finestra Access Point breve.
 - ⚠️ **HTTP in chiaro**: la Web UI è servita in HTTP, quindi le password viaggiano non cifrate sulla rete. Usala su una rete locale fidata e non riutilizzare una password usata altrove.
 - **Cambiare le credenziali**: apri la scheda **Web Login** (barra laterale, dopo **Board Settings**), inserisci la password attuale e il nuovo nome utente/password. Il salvataggio disconnette tutti gli altri dispositivi; quello in uso resta connesso.
-- **Password dimenticata**:
+- **Password dimenticata** (il link **Forgot your password?** sotto il form di accesso mostra i passi per la tua scheda, anche per l'ESP32-P4, che non ha l'access point):
   1. Doppio reset entro 3 secondi: la scheda si avvia come access point `NUT_ESP32_Config` (password `12345678`).
   2. Collegati, apri la Web UI e vai alla scheda **Web Login**.
   3. Imposta le nuove credenziali con **Reset credentials** (senza la password attuale). Tutte le sessioni vengono chiuse.
@@ -305,6 +321,7 @@ La Web UI è protetta da nome utente e password.
 ### 4. Utilizzo Quotidiano
 - Una volta connessa alla rete di casa, la scheda ottiene un indirizzo IP dal tuo router. La scheda **Network** lo mostra; per trovarla sempre allo stesso indirizzo, riservane uno al suo indirizzo MAC nel router.
 - **Dashboard Web**: Naviga verso l'indirizzo IP della scheda nel tuo browser per vedere in tempo reale le statistiche dell'UPS (Batteria, Tensione, Carico, ecc.).
+- **Temperatura del chip**: la barra laterale mostra la temperatura interna dell'ESP32-S3 o dell'ESP32-P4 (**Chip**), non quella ambientale, letta ogni 30 secondi: verde sotto i 70 °C, ambra da 70 °C, rossa da 85 °C. Resta nascosta finché la scheda non ha una lettura valida.
 - **Client NUT**: Configura Home Assistant o il tuo NAS per connettersi all'IP della scheda sulla porta `3493`.
 - **Credenziali NUT**: si impostano nella scheda **NUT Server**, insieme al nome dell'UPS. Valgono subito, senza riavvio: i client NUT collegati vengono scollegati e si ricollegano con le impostazioni nuove. Ai client NUT servono per eseguire comandi e cambiare impostazioni (`upscmd`, `upsrw`, comandi di Home Assistant); la lettura dei dati funziona anche senza, come in NUT. Sono facoltative: senza credenziali NUT impostate i client NUT possono solo leggere i dati, e comandi e modifiche delle impostazioni vengono rifiutati (`ERR ACCESS-DENIED`), come fa NUT senza utenti in `upsd.users`. Username e password vanno insieme; lascia vuota la password per conservare quella attuale e usa **Remove NUT credentials** per cancellarle entrambe.
 - **Nome dell'UPS**: i client NUT indicano l'UPS con il campo **UPS Name** della scheda NUT (predefinito `ups`), non con il modello, per esempio `upsc ups@192.168.1.50`.
@@ -315,7 +332,7 @@ La Web UI è protetta da nome utente e password.
 - **Hostname** (scheda **Network**): il nome che la scheda comunica al router, da 1 a 32 lettere, cifre e trattini. Vuoto significa il predefinito `esp32-nut-xxxxxx`. La scheda si riavvia per applicarlo.
 - **Modulo Ethernet W5500** (scheda **Network**, ESP32-S3, spento di default): i pin di un W5500 collegato alla scheda e il collegamento da usare (Automatic, Ethernet, Wi-Fi), vedi [Ethernet con un modulo W5500](#ethernet-con-un-modulo-w5500-esp32-s3). La scheda si riavvia per applicarli.
 - **Automatic shutdown** (scheda **Board Settings**, disattivato di default): quando l'UPS è a batteria e segnala batteria scarica (`OB LB`), la scheda invia una volta `shutdown.default`, anche senza client NUT collegati, e non lo invia di nuovo finché l'UPS non torna in rete. La soglia è `battery.charge.low` / `battery.runtime.low` dell'UPS (scheda **UPS Settings**). Se l'UPS si riaccende al ritorno della corrente dipende dal modello.
-- **Time** (scheda **Board Settings**): NTP attivo di default (`pool.ntp.org`, UTC), con un elenco di fusi orari con ora legale automatica. L'ora serve solo a mostrarla nel System Log e a scriverla nelle righe syslog; senza accesso a Internet la scheda funziona come prima.
+- **Time** (scheda **Board Settings**): NTP attivo di default (`pool.ntp.org`, UTC), con un elenco di fusi orari con ora legale automatica. L'ora serve solo a mostrarla nel System Log e a scriverla nelle righe syslog; senza accesso a Internet la scheda funziona come prima. La barra laterale mostra l'ora della scheda (**Time**, accanto a **Uptime**): verde con l'ora di rete e un fuso diverso da UTC, ambra con **not synced** o finché il fuso resta UTC (quello che lascia un full erase, per cui le ore nei log e nelle righe syslog sono in UTC senza alcun avviso); un clic apre queste impostazioni.
 - **Status LED** (scheda **Board Settings**, ESP32-S3): spegnilo o scegline la luminosità.
 - **Q\* UPS driver** (scheda **Board Settings**, solo con un [UPS Q\*](#ups-q-megatecq1-nutdrv_qx) collegato): il protocollo rilevato dalla scheda e le opzioni `protocol` e `novendor` di `ups.conf` di NUT. Lascia Protocol su **Automatic** a meno che NUT non richieda un protocollo preciso per il tuo modello: alcuni protocolli rispondono alla stessa interrogazione (`hunnox` viene rilevato come `megatec`), come in NUT. Si applicano subito, senza riavvio.
 - **Custom variables** (scheda **NUT Server**): fino a 16 valori che i client NUT vedono al posto di quelli dell'UPS, o come variabili in più. `ups.status`, `ups.status.*`, `device.type` e `driver.parameter.*` non si possono impostare, e una variabile scrivibile con un valore personalizzato diventa di sola lettura. Quando l'UPS non misura la potenza reale, `ups.realpower.nominal` (W, la potenza di targa) permette alla scheda di stimare `ups.realpower` dal carico, mostrata nella card Real Power con il segno "≈ Estimated" e la formula, e ai client NUT; in sua assenza `ups.power.nominal` (VA) dà carico × VA × 0,6. La stima è giusta solo se l'UPS esprime il carico in percentuale dei watt; se lo esprime in percentuale dei VA, la stima viene troppo alta.

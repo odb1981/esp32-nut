@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <unity.h>
+#include <fstream>
 #include <string>
 #include "NutTable.h"
 #include "IUSBHostUPS.h"
@@ -82,7 +83,7 @@ void test_bind_any_report_type_first_in_descriptor_order() {
         { "battery.charge.low", ST_FLAG_RW | ST_FLAG_STRING, 10, "UPS.PowerSummary.RemainingCapacityLimit", "%.0f", HU_FLAG_SEMI_STATIC, Conv::Number, nullptr, 0 },
     };
     std::vector<HIDUsageDef> only_input = { mk("UPS.PowerSummary.RemainingCapacityLimit", 0x00850029, 1, 7) };
-    std::vector<Bound> b = bind(t, 1, only_input);
+    std::vector<Bound> b = NutTable::bind(t, 1, only_input);
     TEST_ASSERT_EQUAL(1, b.size());
     TEST_ASSERT_EQUAL(0, b[0].idx);
     TEST_ASSERT_EQUAL(-1, b[0].twin_idx);
@@ -91,7 +92,7 @@ void test_bind_any_report_type_first_in_descriptor_order() {
         mk("UPS.PowerSummary.RemainingCapacityLimit", 0x00850029, 1, 7),
         mk("UPS.PowerSummary.RemainingCapacityLimit", 0x00850029, 3, 7),
     };
-    b = bind(t, 1, both);
+    b = NutTable::bind(t, 1, both);
     TEST_ASSERT_EQUAL(0, b[0].idx);
     TEST_ASSERT_EQUAL(1, b[0].twin_idx);
 }
@@ -100,7 +101,7 @@ void test_bind_skips_rows_without_path() {
     size_t n;
     const HidInfo* t = apcHid2Nut(n);
     std::vector<HIDUsageDef> none;
-    TEST_ASSERT_EQUAL(0, bind(t, n, none).size());
+    TEST_ASSERT_EQUAL(0, NutTable::bind(t, n, none).size());
 }
 
 void test_mge_first_row_wins_battery_charge_low() {
@@ -111,7 +112,7 @@ void test_mge_first_row_wins_battery_charge_low() {
         mk("UPS.PowerSummary.RemainingCapacityLimit", 0x00850029, 3, 2),
         mk("UPS.PowerSummary.0xFFFF004D", 0xffff004d, 3, 3),
     };
-    std::vector<Bound> b = bind(t, n, usages);
+    std::vector<Bound> b = NutTable::bind(t, n, usages);
     // Both rows are in the table since US-073: the RW one (2013) first, then the read-only one
     TEST_ASSERT_EQUAL(2, b.size());
     TEST_ASSERT_EQUAL_STRING("battery.charge.low", b[0].info->info_type);
@@ -133,7 +134,7 @@ static const HidInfo kTwoCandidates[] = {
 
 void test_failed_first_value_hands_over_to_next_row() {
     std::vector<HIDUsageDef> usages = { mk("UPS.A", 1, 3), mk("UPS.B", 2, 3) };
-    std::vector<Bound> b = bind(kTwoCandidates, 2, usages);
+    std::vector<Bound> b = NutTable::bind(kTwoCandidates, 2, usages);
     Context ctx;
     // The later row converts first, but waits for the earlier one (table order)
     onValue(b, 1, 1, ctx);
@@ -151,7 +152,7 @@ void test_failed_first_value_hands_over_to_next_row() {
 
 void test_first_good_value_wins_and_later_failure_keeps_value() {
     std::vector<HIDUsageDef> usages = { mk("UPS.A", 1, 3), mk("UPS.B", 2, 3) };
-    std::vector<Bound> b = bind(kTwoCandidates, 2, usages);
+    std::vector<Bound> b = NutTable::bind(kTwoCandidates, 2, usages);
     Context ctx;
     onValue(b, 0, 2, ctx);
     TEST_ASSERT_TRUE(b[0].role == Bound::Role::ACTIVE);
@@ -165,7 +166,7 @@ void test_first_good_value_wins_and_later_failure_keeps_value() {
 
 void test_finish_init_fails_unread_rows() {
     std::vector<HIDUsageDef> usages = { mk("UPS.A", 1, 3), mk("UPS.B", 2, 3) };
-    std::vector<Bound> b = bind(kTwoCandidates, 2, usages);
+    std::vector<Bound> b = NutTable::bind(kTwoCandidates, 2, usages);
     Context ctx;
     onValue(b, 1, 0, ctx);
     TEST_ASSERT_TRUE(b[1].role == Bound::Role::PENDING); // blocked by the unread row A
@@ -179,7 +180,7 @@ void test_absent_rows_take_default() {
     size_t n;
     const HidInfo* t = mgeHid2Nut(n);
     std::vector<HIDUsageDef> usages = { mk("UPS.OutletSystem.Outlet.OutletID", 0x00840021, 3, 11, { 0, 0, 2 }) };
-    std::vector<Bound> b = bind(t, n, usages);
+    std::vector<Bound> b = NutTable::bind(t, n, usages);
     // Since US-074 outlet.id (mge-hid.c:2260) reads the same OutletID, before outlet.desc
     TEST_ASSERT_EQUAL(2, b.size());
     TEST_ASSERT_EQUAL_STRING("outlet.id", b[0].info->info_type);
@@ -195,7 +196,7 @@ void test_read_only_row_is_bound_but_not_rw() {
         { "battery.charge.low", ST_FLAG_RW | ST_FLAG_STRING, 5, "UPS.RW", "%.0f", 0, Conv::Number, nullptr, 0 },
     };
     std::vector<HIDUsageDef> usages = { mk("UPS.RO", 1, 3), mk("UPS.RW", 2, 3) };
-    std::vector<Bound> b = bind(t, 2, usages);
+    std::vector<Bound> b = NutTable::bind(t, 2, usages);
     Context ctx;
     onValue(b, 1, 20, ctx);
     onValue(b, 0, 10, ctx);
@@ -1080,6 +1081,57 @@ void test_writable_variables_driver_side_flag() {
     }
 }
 
+// US-071: usbhid-ups gives every row it finds its info_flags and, for ST_FLAG_STRING, its
+// info_len as aux (usbhid-ups.c:2502-2507); GET TYPE answers STRING:<aux> from them
+class StringRowDriver : public GenericDriver {
+public:
+    const HidInfo* hid2nut(size_t& n) const override {
+        static const HidInfo t[] = {
+            { "ups.readonly", 0, 0, "UPS.RO", "%.0f", 0, Conv::Number, nullptr, 0 },
+            { "ups.label", ST_FLAG_STRING, 12, "UPS.Label", "%.0f", 0, Conv::Number, nullptr, 0 },
+        };
+        n = sizeof(t) / sizeof(t[0]);
+        return t;
+    }
+};
+
+void test_string_length_from_active_rows() {
+    PlanHost host;
+    EatonDriver drv;
+    drv.setup();
+    UPSData data;
+    eatonChargeLow(host);
+    eatonOutletId(host);
+    feedReport(drv, host, data, 0x22, 3, 20);
+    feedReport(drv, host, data, 0x0B, 3, 1);
+    uint8_t len = 0;
+    // mge-hid.c: battery.charge.low ST_FLAG_RW | ST_FLAG_STRING, 5 (the row that won the INIT rule)
+    TEST_ASSERT_TRUE(drv.stringLength("battery.charge.low", len));
+    TEST_ASSERT_EQUAL_UINT8(5, len);
+    len = 0;
+    TEST_ASSERT_TRUE(drv.stringLength("BATTERY.CHARGE.LOW", len)); // strcasecmp
+    TEST_ASSERT_EQUAL_UINT8(5, len);
+    // outlet.desc, HU_FLAG_ABSENT with ST_FLAG_STRING, 20 (usbhid-ups.c:2341-2346)
+    TEST_ASSERT_TRUE(drv.stringLength("outlet.desc", len));
+    TEST_ASSERT_EQUAL_UINT8(20, len);
+    TEST_ASSERT_FALSE(drv.stringLength("no.such.var", len));
+
+    PlanHost host2;
+    StringRowDriver drv2;
+    drv2.setup();
+    UPSData data2;
+    host2._usages.push_back(field("UPS.RO", 0x00840001, 0x01, 3, 8, 0, 100));
+    host2._usages.push_back(field("UPS.Label", 0x00840003, 0x03, 3, 8, 0, 100));
+    feedReport(drv2, host2, data2, 0x01, 3, 5);
+    feedReport(drv2, host2, data2, 0x03, 3, 7);
+    TEST_ASSERT_EQUAL_STRING("7", data2.get("ups.label").c_str());
+    // A read-only row with ST_FLAG_STRING
+    TEST_ASSERT_TRUE(drv2.stringLength("ups.label", len));
+    TEST_ASSERT_EQUAL_UINT8(12, len);
+    // Without ST_FLAG_STRING upsd answers NUMBER
+    TEST_ASSERT_FALSE(drv2.stringLength("ups.readonly", len));
+}
+
 // --- descriptions and tables ---
 
 void test_describe_case_insensitive() {
@@ -1091,12 +1143,37 @@ void test_describe_case_insensitive() {
     TEST_ASSERT_NULL(describe("no.such.var"));
 }
 
+// US-071: every VARDESC line of cmdvartab, as desc_load() of upsd reads them (server/desc.c)
+void test_describe_matches_cmdvartab() {
+    std::ifstream f("nut_repo/data/cmdvartab");
+    TEST_ASSERT_TRUE_MESSAGE(f.is_open(),
+        "nut_repo/data/cmdvartab missing: clone networkupstools/nut into nut_repo at the commit of nut_repo.commit");
+    std::string line;
+    size_t count = 0;
+    while (std::getline(f, line)) {
+        if (line.compare(0, 8, "VARDESC ") != 0) continue;
+        size_t name_start = line.find_first_not_of(" \t", 8);
+        size_t name_end = line.find_first_of(" \t", name_start);
+        size_t open = line.find('"', name_end);
+        size_t close = line.rfind('"');
+        TEST_ASSERT_TRUE_MESSAGE(name_end != std::string::npos && open != std::string::npos && close > open,
+                                 line.c_str());
+        std::string name = line.substr(name_start, name_end - name_start);
+        std::string text = line.substr(open + 1, close - open - 1);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(text.c_str(), describe(name.c_str()), name.c_str());
+        count++;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(count > 0, "no VARDESC line in nut_repo/data/cmdvartab");
+    // list_get() compares with strcasecmp
+    TEST_ASSERT_EQUAL_STRING("UPS status", describe("UPS.STATUS"));
+}
+
 void test_ecoflow_table() {
     // ecoflow-hid.c:184
     size_t n;
     const HidInfo* t = ecoflowHid2Nut(n);
     std::vector<HIDUsageDef> usages = { mk("UPS.PowerSummary.RemainingCapacityLimit", 0x00850029, 3) };
-    std::vector<Bound> b = bind(t, n, usages);
+    std::vector<Bound> b = NutTable::bind(t, n, usages);
     TEST_ASSERT_EQUAL(1, b.size());
     TEST_ASSERT_EQUAL_STRING("battery.charge.low", b[0].info->info_type);
     TEST_ASSERT_EQUAL(5, b[0].info->info_len);
@@ -1104,7 +1181,7 @@ void test_ecoflow_table() {
 
 void test_tables_hold_only_rw_rows_without_ups_delay() {
     // US-066 scope: the RW rows of each subdriver, minus ups.delay.* (applyDefaultDelays)
-    // and the three stateful mge rows left to US-070. Since US-073 mgeHid2Nut() has its
+    // and the three stateful mge rows, not ported. Since US-073 mgeHid2Nut() has its
     // read-only and BOOL rows too, cpsHid2Nut() since US-075, apcHid2Nut() since US-076,
     // ecoflowHid2Nut() since US-078: only their RW rows are counted.
     const HidInfo* (*tables[])(size_t&) = { mgeHid2Nut, apcHid2Nut, cpsHid2Nut, ecoflowHid2Nut };
@@ -1184,7 +1261,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_check_set_value_length_limit);
     RUN_TEST(test_check_set_value_invalid_enum);
     RUN_TEST(test_writable_variables_driver_side_flag);
+    RUN_TEST(test_string_length_from_active_rows);
     RUN_TEST(test_describe_case_insensitive);
+    RUN_TEST(test_describe_matches_cmdvartab);
     RUN_TEST(test_ecoflow_table);
     RUN_TEST(test_tables_hold_only_rw_rows_without_ups_delay);
     return UNITY_END();

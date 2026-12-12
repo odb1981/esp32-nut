@@ -9,6 +9,11 @@
 #include <ArduinoJson.h>
 #include "core/app_logger.h"
 #include "core/crash_diag.h"
+#include "core/mem_diag.h"
+#include "core/task_stack_probe.h"
+#include "core/log_dispatcher.h"
+#include "LogSince.h"
+#include "core/chip_temp_sampler.h"
 #include "network/web_assets.h"
 #include <Update.h>
 #include "esp_task_wdt.h"
@@ -16,6 +21,15 @@
 
 #ifndef FIRMWARE_VERSION
 #define FIRMWARE_VERSION "dev"
+#endif
+// Release file of this build (US-155: the browser builds the download link from it)
+#ifdef NUT_RELEASE_SUFFIX
+static const char* kReleaseSuffix = NUT_RELEASE_SUFFIX;
+#else
+static const char* kReleaseSuffix = nullptr;
+#endif
+#ifndef NUT_UPDATE_REPO
+#define NUT_UPDATE_REPO "maverick1982/esp32-nut"
 #endif
 
 WebConfigServer::WebConfigServer(ConfigManager& config_mgr) 
@@ -56,6 +70,9 @@ void WebConfigServer::begin(bool isAPMode) {
     credentials.begin();
     // Sessioni "Remember me" salvate nel blob NVS "sessions" (ADR 0009)
     sessions.begin();
+    // Passi di "Forgot your password?" nella pagina di login (US-149)
+    auth.setRecoveryMethod(board().has_wifi ? AuthService::RecoveryMethod::AccessPoint
+                                            : AuthService::RecoveryMethod::RecoveryWindow);
     AppLogger::log("INFO", credentials.hasCredentials()
         ? "[AUTH] Web UI credentials configured"
         : "[AUTH] No Web UI credentials: first-use setup required");
@@ -84,6 +101,7 @@ void WebConfigServer::begin(bool isAPMode) {
 
     // Serve explicitly the index.html on root
     server.on("/", HTTP_GET, guarded([this]() {
+        sendSessionRenewal();
         server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         server.sendHeader("Pragma", "no-cache");
         server.sendHeader("Expires", "-1");
@@ -107,11 +125,15 @@ void WebConfigServer::begin(bool isAPMode) {
     // protected by the login
     server.on("/api/nut/overrides", HTTP_GET, guarded([this]() { handleGetNutOverrides(); }));
     server.on("/api/nut/overrides", HTTP_POST, guarded([this]() { handleSetNutOverrides(); }));
+    server.on("/api/nut/ignorelb", HTTP_POST, guarded([this]() { handleSetIgnoreLb(); })); // US-158
     // Board page (US-094): not public in AuthPolicy, so protected by the login
     server.on("/api/board", HTTP_GET, guarded([this]() { handleGetBoard(); }));
     server.on("/api/board", HTTP_POST, guarded([this]() { handleSetBoard(); }));
     // Hostname (US-113), on every board; not public in AuthPolicy, so protected by the login
     server.on("/api/network/hostname", HTTP_POST, guarded([this]() { handleSetHostname(); }));
+    // Static IP of the Wi-Fi station (US-162) and of Ethernet (US-163), on every board; in AP
+    // and in the recovery window too, protected by the login like the hostname
+    server.on("/api/network/static-ip", HTTP_POST, guarded([this]() { handleSetStaticIp(); }));
     // W5500 wired by the user (US-126), only on boards that offer it (404 on the P4); in AP
     // and in station, protected by the login like the hostname
     if (board().spi_eth.available) {
@@ -121,8 +143,6 @@ void WebConfigServer::begin(bool isAPMode) {
     // Remote logging of the System Logs page (US-116): not public in AuthPolicy (ADR 0009),
     // so protected by the login
     server.on("/api/update", HTTP_GET, guarded([this]() { handleGetUpdate(); }));
-    server.on("/api/update/check", HTTP_POST, guarded([this]() { handleUpdateCheck(); }));
-    server.on("/api/update/install", HTTP_POST, guarded([this]() { handleUpdateInstall(); }));
     server.on("/api/update/settings", HTTP_POST, guarded([this]() { handleUpdateSettings(); }));
     server.on("/api/logging", HTTP_GET, guarded([this]() { handleGetLogging(); }));
     server.on("/api/logging", HTTP_POST, guarded([this]() { handleSetLogging(); }));
@@ -148,6 +168,9 @@ void WebConfigServer::begin(bool isAPMode) {
         // API classica e non chunkWrite(): sendContent() usa il chunked solo con HTTP/1.1
         UsbDiagSnapshot snap;
         usb_ups->snapshotUSBDiagnostics(snap);
+        // Heap figures and failed allocations (US-156), the same as in /api/system-status
+        MemDiagData mem;
+        MemDiag::snapshot(mem);
         // Ora della scheda degli scambi Q* (US-136), nel formato delle righe del System Log
         WallClock ref;
         if (ntp_clock && ntp_clock->reference(ref)) {
@@ -163,7 +186,7 @@ void WebConfigServer::begin(bool isAPMode) {
         ChunkWriter writer(buf, sizeof(buf), [this](const char* data, size_t len) {
             server.sendContent(data, len);
         });
-        UsbDiagJson::write(snap, writer);
+        UsbDiagJson::write(snap, writer, &mem);
         writer.flush();
         server.sendContent("");
     }));
@@ -202,11 +225,7 @@ void WebConfigServer::begin(bool isAPMode) {
             // Nessun file ricevuto (body non multipart): niente "OK" e niente riavvio
             if (!ota_upload_started) {
                 server.sendHeader("Connection", "close");
-                if (update_service && update_service->busy()) {
-                    server.send(409, "application/json", "{\"error\":\"An online update is in progress\"}");
-                } else {
-                    server.send(400, "application/json", "{\"error\":\"multipart upload required\"}");
-                }
+                server.send(400, "application/json", "{\"error\":\"multipart upload required\"}");
                 return;
             }
             ota_upload_started = false;
@@ -250,12 +269,10 @@ void WebConfigServer::loop() {
         AppLogger::log("INFO", "[AUTH] Recovery window closed: expired, the current credentials stay valid");
     }
 
-    if (update_service && update_service->takeRestartRequest()) {
-        should_restart = true;
-        restart_request_time = millis();
-    }
-
     if (should_restart && (millis() - restart_request_time >= 1000)) {
+        // US-152: the high water marks start again at every boot, and saving the settings,
+        // an OTA upload or a restore end here: their peak is only in this line
+        TaskStackProbe::log("before restart");
         if (ups_source) {
             ups_source->end();
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -271,6 +288,10 @@ void WebConfigServer::setUPS(USBHostUPS* ups) {
 
 void WebConfigServer::setNetwork(AppNetworkManager* net) {
     network = net;
+}
+
+void WebConfigServer::setChipTemperature(const ChipTemperatureReading* reading) {
+    chip_temperature = reading;
 }
 
 void WebConfigServer::setBoardSettings(BoardSettingsStore* store, const BoardSettings& settings) {
@@ -300,7 +321,7 @@ void WebConfigServer::handleGetBoard() {
     bool has_qx = usb_ups && usb_ups->qxDriverInfo(detected);
     qx.detected = detected.c_str();
     server.send(200, "application/json",
-                WebApiJson::boardSettingsJson(board(), board_settings, autoShutdownAvailability(),
+                WebApiJson::boardSettingsJson(board_in_use, board_settings, autoShutdownAvailability(),
                                               has_qx ? &qx : nullptr));
 }
 
@@ -314,8 +335,8 @@ void WebConfigServer::handleSetBoard() {
     BoardSettings next;
     bool restart = false;
     String rejected;
-    if (int status = WebApiJson::checkBoardSettingsBody(doc, board(), board_settings, autoShutdownAvailability(),
-                                                        next, restart, rejected)) {
+    if (int status = WebApiJson::checkBoardSettingsBody(doc, board_in_use, board_settings,
+                                                        autoShutdownAvailability(), next, restart, rejected)) {
         server.send(status, "application/json", rejected);
         return;
     }
@@ -326,14 +347,17 @@ void WebConfigServer::handleSetBoard() {
     bool led_changed = next.led_on != board_settings.led_on || next.led_level != board_settings.led_level;
     bool sd_changed = next.auto_shutdown != board_settings.auto_shutdown;
     bool qx_changed = strcmp(next.qx_protocol, board_settings.qx_protocol) != 0 ||
-                      next.qx_novendor != board_settings.qx_novendor;
+                      next.qx_novendor != board_settings.qx_novendor ||
+                      next.qx_one_pack != board_settings.qx_one_pack; // US-153
     board_settings = next;
     if (qx_changed) {
         // US-138: applied by the poll task, the detection starts again without a restart
-        AppLogger::log("INFO", "[BOARD] Q* driver settings: protocol %s, novendor %s (by '%s')",
+        AppLogger::log("INFO",
+                       "[BOARD] Q* driver settings: protocol %s, novendor %s, battery_voltage_reports_one_pack %s "
+                       "(by '%s')",
                        next.qx_protocol[0] ? next.qx_protocol : "auto", next.qx_novendor ? "on" : "off",
-                       webUiUser().c_str());
-        if (usb_ups) usb_ups->setQxSettings(next.qx_protocol, next.qx_novendor);
+                       next.qx_one_pack ? "on" : "off", webUiUser().c_str());
+        if (usb_ups) usb_ups->setQxSettings(next.qx_protocol, next.qx_novendor, next.qx_one_pack);
     }
     if (sd_changed) {
         if (auto_shutdown) auto_shutdown->setEnabled(next.auto_shutdown);
@@ -361,9 +385,46 @@ void WebConfigServer::setHostnameStore(HostnameStore* store, const String& saved
     saved_hostname = saved;
 }
 
-void WebConfigServer::setNutOverrides(NvsNutOverrideStore* store, std::vector<NutOverride>* list) {
+void WebConfigServer::setStaticIpStore(StaticIpStore* store, const StaticIpConfig& saved, bool in_use) {
+    static_ip_store = store;
+    saved_static_ip = saved;
+    static_ip_in_use = in_use;
+}
+
+void WebConfigServer::setNutOverrides(NvsNutOverrideStore* store, std::vector<NutOverride>* list, bool* ignorelb) {
     nut_override_store = store;
     nut_overrides = list;
+    nut_ignorelb = ignorelb;
+}
+
+void WebConfigServer::applyLowBatteryRule() {
+    if (!usb_ups || !nut_overrides) return;
+    usb_ups->setLowBatteryRule(NutOverrides::lowBatteryRule(*nut_overrides, nut_ignorelb && *nut_ignorelb));
+}
+
+// ignorelb of the NUT Server page (US-158): saved, then applied at once to the USB host
+// (ups.status of every reader) and read by the NUT server at the next reply
+void WebConfigServer::handleSetIgnoreLb() {
+    if (!requireJson()) return;
+    if (!nut_override_store || !nut_overrides || !nut_ignorelb) {
+        server.send(503, "application/json", "{\"error\":\"Not available\"}");
+        return;
+    }
+    bool on = false;
+    String response;
+    if (int status = WebApiJson::checkIgnoreLbBody(server.arg("plain"), on, response)) {
+        server.send(status, "application/json", response);
+        return;
+    }
+    if (!nut_override_store->saveIgnoreLb(on)) {
+        AppLogger::log("ERROR", "[NUT] Cannot save ignorelb to NVS");
+        server.send(500, "application/json", "{\"error\":\"Failed to save\"}");
+        return;
+    }
+    *nut_ignorelb = on;
+    applyLowBatteryRule();
+    AppLogger::log("INFO", "[NUT] ignorelb turned %s by '%s'", on ? "on" : "off", webUiUser().c_str());
+    server.send(200, "application/json", WebApiJson::nutOverridesJson(*nut_overrides, ups_source, on));
 }
 
 void WebConfigServer::setNutServer(NUTServer* server) {
@@ -374,7 +435,8 @@ void WebConfigServer::setNutServer(NUTServer* server) {
 void WebConfigServer::handleGetNutOverrides() {
     static const std::vector<NutOverride> none;
     server.send(200, "application/json",
-                WebApiJson::nutOverridesJson(nut_overrides ? *nut_overrides : none, ups_source));
+                WebApiJson::nutOverridesJson(nut_overrides ? *nut_overrides : none, ups_source,
+                                             nut_ignorelb && *nut_ignorelb));
 }
 
 // Replaces the whole list: saved first, then used by the NUT server at once (same task)
@@ -402,9 +464,13 @@ void WebConfigServer::handleSetNutOverrides() {
         float real_w = 0.0f, apparent_va = 0.0f;
         NutOverrides::powerNominals(*nut_overrides, real_w, apparent_va);
         usb_ups->setCustomPowerNominals(real_w, apparent_va);
+        // US-153: the battery values for the Q* driver, from its next connection
+        usb_ups->setCustomBattery(NutOverrides::batteryOverrides(*nut_overrides));
     }
+    applyLowBatteryRule(); // US-158: a new battery.charge.low applies at once
     AppLogger::log("INFO", "[NUT] Custom variables saved (%u) by '%s'", (unsigned)next.size(), webUiUser().c_str());
-    server.send(200, "application/json", WebApiJson::nutOverridesJson(*nut_overrides, ups_source));
+    server.send(200, "application/json", WebApiJson::nutOverridesJson(*nut_overrides, ups_source,
+                                                                     nut_ignorelb && *nut_ignorelb));
 }
 
 void WebConfigServer::handleSetHostname() {
@@ -440,12 +506,47 @@ void WebConfigServer::handleSetHostname() {
     restart_request_time = millis();
 }
 
+// Static IP of the Network page (US-162): saved, then applied by the restart
+void WebConfigServer::handleSetStaticIp() {
+    if (!requireJson()) return;
+    JsonDocument doc;
+    if (!server.hasArg("plain") || deserializeJson(doc, server.arg("plain"))) {
+        server.send(400, "application/json", "{\"error\":\"Invalid request\"}");
+        return;
+    }
+    StaticIpConfig next;
+    String rejected;
+    if (int status = WebApiJson::checkStaticIpBody(doc, saved_static_ip, next, rejected)) {
+        server.send(status, "application/json", rejected);
+        return;
+    }
+    if (next == saved_static_ip) {
+        server.send(200, "application/json", "{\"success\":true,\"restart\":false}");
+        return;
+    }
+    if (!static_ip_store || !static_ip_store->save(next)) {
+        server.send(500, "application/json", "{\"error\":\"Failed to save the static IP\"}");
+        return;
+    }
+    saved_static_ip = next;
+    server.send(200, "application/json", "{\"success\":true,\"restart\":true}");
+    if (next.enabled) {
+        AppLogger::log("INFO", "[NETWORK] Static IP %s/%d saved by '%s': restarting",
+                       StaticIp::format(next.ip).c_str(), StaticIp::prefixLength(next.mask), webUiUser().c_str());
+    } else {
+        AppLogger::log("INFO", "[NETWORK] Static IP turned off by '%s': DHCP after the restart", webUiUser().c_str());
+    }
+    should_restart = true;
+    restart_request_time = millis();
+}
+
 // --- W5500 of the Network page (US-126) ---
 
 void WebConfigServer::setEthSpi(EthSpiStore* store, const EthSpiSettings& settings, NetworkMode mode) {
     eth_spi_store = store;
     eth_spi = settings;
     eth_mode = mode;
+    board_in_use = boardWithEthSpi(board(), settings);
 }
 
 void WebConfigServer::handleGetEthSpi() {
@@ -516,70 +617,27 @@ void WebConfigServer::handleSetEthSpi() {
 
 // --- Remote logging of the System Logs page (US-116, ADR 0012) ---
 
-void WebConfigServer::setUpdateService(UpdateService* updates) {
-    update_service = updates;
+void WebConfigServer::setUpdateSettings(UpdateSettings* settings) {
+    update_settings = settings;
 }
 
+// US-155: what the browser needs to compare this build with the latest GitHub release.
+// The board never connects to GitHub
 void WebConfigServer::handleGetUpdate() {
-    if (!update_service) {
-        server.send(503, "application/json", "{\"error\":\"Online update not available\"}");
+    if (!update_settings) {
+        server.send(503, "application/json", "{\"error\":\"Update check not available\"}");
         return;
     }
     server.sendHeader("Cache-Control", "no-store");
-    server.send(200, "application/json", WebApiJson::updateStatusJson(update_service->status()));
-}
-
-static int updateRequestStatus(UpdateService::Request r, String& response) {
-    switch (r) {
-    case UpdateService::Request::Accepted:
-        response = "{\"success\":true}";
-        return 202;
-    case UpdateService::Request::TooSoon:
-        response = "{\"error\":\"Checked a moment ago, try again in 30 seconds\"}";
-        return 429;
-    case UpdateService::Request::NotInstallable:
-        response = "{\"error\":\"No verified update to install\"}";
-        return 409;
-    default:
-        response = "{\"error\":\"An update check or install is already running\"}";
-        return 409;
-    }
-}
-
-void WebConfigServer::handleUpdateCheck() {
-    if (!requireJson()) return;
-    if (!update_service) {
-        server.send(503, "application/json", "{\"error\":\"Online update not available\"}");
-        return;
-    }
-    String response;
-    int status = updateRequestStatus(update_service->requestCheck(), response);
-    server.send(status, "application/json", response);
-}
-
-void WebConfigServer::handleUpdateInstall() {
-    if (!requireJson()) return;
-    if (!update_service) {
-        server.send(503, "application/json", "{\"error\":\"Online update not available\"}");
-        return;
-    }
-    if (ota_upload_started || Update.isRunning()) {
-        server.send(409, "application/json", "{\"error\":\"A firmware upload is in progress\"}");
-        return;
-    }
-    String response;
-    UpdateService::Request r = update_service->requestInstall();
-    int status = updateRequestStatus(r, response);
-    if (r == UpdateService::Request::Accepted) {
-        AppLogger::log("INFO", String("[UPDATE] Online update started from the Web UI by '") + webUiUser() + "'");
-    }
-    server.send(status, "application/json", response);
+    server.send(200, "application/json",
+                WebApiJson::updateInfoJson(FIRMWARE_VERSION, NUT_UPDATE_REPO, kReleaseSuffix,
+                                           update_settings->autoCheck()));
 }
 
 void WebConfigServer::handleUpdateSettings() {
     if (!requireJson()) return;
-    if (!update_service) {
-        server.send(503, "application/json", "{\"error\":\"Online update not available\"}");
+    if (!update_settings) {
+        server.send(503, "application/json", "{\"error\":\"Update check not available\"}");
         return;
     }
     JsonDocument doc;
@@ -593,18 +651,19 @@ void WebConfigServer::handleUpdateSettings() {
         server.send(status, "application/json", rejected);
         return;
     }
-    if (!update_service->setAutoCheck(auto_check)) {
+    if (!update_settings->setAutoCheck(auto_check)) {
         server.send(500, "application/json", "{\"error\":\"Failed to save settings\"}");
         return;
     }
-    AppLogger::log("INFO", String("[UPDATE] Daily update check ") + (auto_check ? "enabled" : "disabled") + " by '" +
+    AppLogger::log("INFO", String("[UPDATE] Update check when the Web UI opens ") + (auto_check ? "enabled" : "disabled") + " by '" +
                                webUiUser() + "'");
     server.send(200, "application/json", "{\"success\":true}");
 }
 
-void WebConfigServer::setRemoteLog(LogSettingsStore* store, SyslogOutput* syslog) {
+void WebConfigServer::setRemoteLog(LogSettingsStore* store, SyslogOutput* syslog, LogDispatcher* dispatcher) {
     log_store = store;
     syslog_output = syslog;
+    log_dispatcher = dispatcher;
 }
 
 void WebConfigServer::handleGetLogging() {
@@ -642,6 +701,13 @@ void WebConfigServer::handleSetLogging() {
     // and tells the syslog server (SyslogChange.h)
     String who = webUiUser();
     syslog_output->configure(next, who.length() > 0 ? who : String("Web UI"));
+    // Syslog on: queue and log task, if they do not exist yet. After configure(), so the
+    // first poll() of a new task finds the settings to apply. Syslog off: the log task
+    // applies it, tells the previous server and frees itself (US-151)
+    if (next.enabled && log_dispatcher && !log_dispatcher->start()) {
+        server.send(503, "application/json", "{\"error\":\"Not enough memory to start remote logging\"}");
+        return;
+    }
     server.send(200, "application/json", "{\"success\":true}");
 }
 
@@ -772,7 +838,11 @@ void WebConfigServer::handleLogs() {
     // without it converts the field "time" (millis) to the browser clock (issue 60)
     WallClock ref;
     bool has_time = ntp_clock && ntp_clock->reference(ref);
-    String logs = has_time ? AppLogger::getLogsJSON(&boardTimeOf, &ref) : AppLogger::getLogsJSON();
+    // ?after=<id>: only the newer lines (US-128). Missing or invalid: every line, as before
+    uint32_t after = 0;
+    if (server.hasArg("after")) parseLogsAfter(server.arg("after").c_str(), after);
+    String logs = has_time ? AppLogger::getLogsJSON(&boardTimeOf, &ref, after)
+                           : AppLogger::getLogsJSON(nullptr, nullptr, after);
     server.sendHeader("X-Uptime-Ms", String(millis()));
     server.send(200, "application/json", logs);
 }
@@ -841,7 +911,11 @@ void WebConfigServer::handleGetConfig() {
     // Name in use, saved name and default (US-113)
     WebApiJson::hostnameJson(doc["network"]["hostname"].to<JsonObject>(), network ? network->hostname() : String(),
                              saved_hostname, network ? network->defaultHostname() : String());
-    
+    // Saved static IP (US-162), on every board (US-163): the section of the Network page.
+    // Paused when saved but not used by this session (access point, recovery window)
+    WebApiJson::staticIpJson(doc["network"]["static_ip"].to<JsonObject>(), saved_static_ip,
+                             saved_static_ip.enabled && !static_ip_in_use);
+
     JsonObject nutObj = doc["nut"].to<JsonObject>();
     nutObj["username"] = config_mgr.getNutConfig().username;
     nutObj["ups_name"] = config_mgr.getNutConfig().ups_name;
@@ -889,8 +963,38 @@ void WebConfigServer::handleSystemStatus() {
     // 49.7 days like millis()
     doc["uptime_s"] = (uint64_t)(esp_timer_get_time() / 1000000LL);
 
+    // Board clock for the sidebar: the page shows the local time and warns when the time is
+    // missing or the zone is still UTC (what a full erase leaves), because the times in the
+    // logs follow it
+    if (ntp_clock) {
+        NtpClock::Status ts = ntp_clock->status();
+        String local, abbr;
+        if (ts.has_time) {
+            struct tm t;
+            char buf[12];
+            NtpClock::localTm(ts.epoch_ms, t);
+            strftime(buf, sizeof(buf), "%H:%M", &t);
+            local = buf;
+            strftime(buf, sizeof(buf), "%Z", &t);
+            abbr = buf;
+        }
+        WebApiJson::clockStatusJson(doc["time"].to<JsonObject>(), ts.has_time, ts.settings.zone, local, abbr);
+    }
+
     CrashDiag::fillJson(doc["diagnostics"].to<JsonObject>());
-    if (update_service) WebApiJson::updateSummaryJson(doc["update"].to<JsonObject>(), update_service->status());
+    // US-156: heap figures and failed allocations, into the same object
+    MemDiagData mem;
+    MemDiag::snapshot(mem);
+    WebApiJson::memDiagJson(doc["diagnostics"].as<JsonObject>(), mem);
+    // US-152: minimum free stack of the watched tasks, left out if the snapshot fails
+    TaskStackReading stacks[TASK_STACKS_COUNT];
+    if (TaskStackProbe::read(stacks)) {
+        WebApiJson::taskStacksJson(doc["diagnostics"]["task_stack_free"].to<JsonObject>(), stacks,
+                                   TASK_STACKS_COUNT);
+    }
+    if (chip_temperature && chip_temperature->valid) {
+        doc["diagnostics"]["chip_temperature_celsius"] = chip_temperature->celsius;
+    }
 
     String response;
     serializeJson(doc, response);
@@ -902,8 +1006,7 @@ void WebConfigServer::handleSystemStatus() {
 // counting it as a USB recovery restart
 void WebConfigServer::handleSystemRestart() {
     if (!requireJson()) return;
-    UpdatePhase phase = update_service ? update_service->status().phase : UpdatePhase::Idle;
-    const char* blocked = WebApiJson::restartBlockedReason(ota_upload_started || Update.isRunning(), phase);
+    const char* blocked = WebApiJson::restartBlockedReason(ota_upload_started || Update.isRunning());
     if (blocked) {
         AppLogger::log("WARN", "[WEB] Restart refused: %s", blocked);
         JsonDocument err;
@@ -1017,6 +1120,7 @@ void WebConfigServer::logVariableRejected(const String& body, bool with_value, c
 }
 
 void WebConfigServer::handleOTAPage() {
+    sendSessionRenewal();
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.sendHeader("Content-Encoding", "gzip");
     server.send_P(200, "text/html", (const char*)web_asset_update_inlined_html, web_asset_update_inlined_html_len);
@@ -1038,12 +1142,10 @@ void WebConfigServer::handleOTAUpload() {
     if (upload.status == UPLOAD_FILE_START) {
         // uri, metodo e header raccolti sono già disponibili: WebServer analizza gli
         // header prima del body multipart. Senza sessione Update.begin() non parte
-        bool online_update = update_service && update_service->busy();
-        ota_rejected = !authorizedQuiet() || online_update;
+        ota_rejected = !authorizedQuiet();
         ota_upload_started = !ota_rejected;
         if (ota_rejected) {
-            AppLogger::log("WARN", online_update ? "[OTA] Upload rejected: online update in progress"
-                                                 : "[OTA] Upload rejected: not authenticated");
+            AppLogger::log("WARN", "[OTA] Upload rejected: not authenticated");
             return;
         }
         AppLogger::log("INFO", String("[OTA] Upload started: ") + upload.filename);
@@ -1095,6 +1197,14 @@ WebServer::THandlerFunction WebConfigServer::guarded(WebServer::THandlerFunction
 
 String WebConfigServer::sessionToken() {
     return AuthPolicy::extractCookie(server.header("Cookie"), AuthService::kSessionCookie);
+}
+
+void WebConfigServer::sendSessionRenewal() {
+    // Solo sessioni persistenti valide, mai in AP né nella finestra di recupero; nessuna
+    // scrittura in NVS: i 30 giorni ripartono nel browser
+    uint32_t now = millis();
+    String cookie = auth.renewalCookie(sessionToken(), is_ap_mode, now, recovery.isOpen(now));
+    if (cookie.length() > 0) server.sendHeader("Set-Cookie", cookie);
 }
 
 AuthDecision WebConfigServer::evaluateRequest() {
